@@ -517,3 +517,58 @@ func TestValidateLiveUITreeCanvasFitAndClamp(t *testing.T) {
 		}
 	}
 }
+
+
+func TestValidateLiveUICanvasEditorProps(t *testing.T) {
+	toProps := func(v any) map[string]json.RawMessage {
+		raw, _ := json.Marshal(v)
+		var out map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+
+	for _, dm := range []string{"", "stroke", "rect", "ellipse", "line", "arrow"} {
+		tree := UITree{
+			Rev: 1,
+			Root: UINode{
+				ID:   "edit_canvas",
+				Kind: UINodeCanvas,
+				Props: toProps(UICanvasProps{
+					Width:       640,
+					Height:      480,
+					Interactive: true,
+					BrushColor:  "#C8282888",
+					BrushWidth:  128,
+					DragMode:    dm,
+					Ops: []UICanvasOp{
+						{Kind: "stroke_path", Color: "#D93829", Width: 6, Points: []float64{10, 10, 50, 50}},
+						{Kind: "rect", Color: "#4A5D4540", X: 5, Y: 5, W: 20, H: 20},
+						{Kind: "line", Color: "#1F2822", X: 0, Y: 0, W: 10, Width: 2},
+						{Kind: "text", Color: "#FFFFFF", X: 10, Y: 10, Text: "Hi"},
+					},
+				}),
+			},
+		}
+		if err := tree.Validate(); err != nil {
+			t.Fatalf("drag_mode %q: expected valid tree, got %v", dm, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		raw  string
+	}{
+		{"brush_width_over_128", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":200,"brush_width":129}}}`},
+		{"bad_brush_color_short", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":200,"brush_color":"#fff"}}}`},
+		{"bad_brush_color_name", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":200,"brush_color":"red"}}}`},
+		{"bad_brush_color_hex", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":200,"brush_color":"#GGGGGG"}}}`},
+		{"bad_drag_mode", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":200,"drag_mode":"polygon"}}}`},
+		{"bad_op_color", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":200,"ops":[{"kind":"rect","color":"rgb(0,0,0)","w":10,"h":10}]}}}`},
+		{"color_on_image_op", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":200,"ops":[{"kind":"image","src":"asset:a.png","color":"#112233","w":10,"h":10}]}}}`},
+	}
+	for _, tc := range invalidCases {
+		if _, err := DecodeTree([]byte(tc.raw)); !errors.Is(err, ErrUITree) {
+			t.Fatalf("case %s: expected ErrUITree, got %v", tc.name, err)
+		}
+	}
+}

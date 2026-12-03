@@ -131,4 +131,34 @@ var (
 
 	// IconLogs represents the Logs Viewer (geometric terminal frame with prompt and lines).
 	IconLogs = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><rect x="2" y="3" width="20" height="18"/><polyline points="6 9 9 12 6 15"/><line x1="12" y1="15" x2="18" y2="15"/><line x1="12" y1="9" x2="18" y2="9"/></svg>`))
+
+	// IconWand represents object removal / magic eraser.
+	IconWand = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><line x1="4" y1="20" x2="15" y2="9"/><polyline points="12 6 15 9 18 6 15 3 12 6"/><line x1="19" y1="11" x2="21" y2="11"/><line x1="13" y1="17" x2="13" y2="19"/><line x1="5" y1="7" x2="7" y2="7"/></svg>`))
+
+	// IconBrush represents freehand paint brush.
+	IconBrush = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M18 3l3 3-9 9-3-3 9-9z"/><path d="M9 12c-2.5 0-4.5 2-4.5 4.5 0 1.5-.8 2.5-1.5 3.5 2.5 0 5-1 6-3 .5-1 .5-3 0-5z"/></svg>`))
+
+	// IconType represents vector text annotation.
+	IconType = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><polyline points="4 7 4 4 20 4 20 7"/><line x1="9" y1="20" x2="15" y2="20"/><line x1="12" y1="4" x2="12" y2="20"/></svg>`))
+
+	// IconBucket represents paint bucket / flood fill.
+	IconBucket = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><polygon points="12 3 3 12 11 20 20 11 12 3"/><line x1="7" y1="7" x2="15" y2="15"/><path d="M20 15c1.5 1.8 2 3 2 4a2 2 0 0 1-4 0c0-1 .5-2.2 2-4z"/></svg>`))
+
+	// IconRedact represents mosaic/blur privacy redaction.
+	IconRedact = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><rect x="3" y="3" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="9" y="9" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/><rect x="15" y="15" width="6" height="6"/></svg>`))
+
+	// IconShapes represents geometric annotation shapes.
+	IconShapes = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><rect x="3" y="11" width="9" height="9"/><circle cx="16" cy="8" r="5"/></svg>`))
+
+	// IconStamp represents clone stamp / watermark stamp.
+	IconStamp = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M9 13V7a3 3 0 0 1 6 0v6"/><rect x="4" y="13" width="16" height="4"/><line x1="4" y1="20" x2="20" y2="20"/></svg>`))
+
+	// IconDroplet represents eyedropper / color sampling.
+	IconDroplet = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M12 2.5L5.5 11a7.5 7.5 0 1 0 13 0L12 2.5z"/></svg>`))
+
+	// IconUndo represents undo edit action.
+	IconUndo = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-5a6 6 0 0 0-6-6H4"/></svg>`))
+
+	// IconRedo represents redo edit action.
+	IconRedo = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-5a6 6 0 0 1 6-6h10"/></svg>`))
 )

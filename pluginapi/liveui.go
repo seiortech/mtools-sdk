@@ -425,6 +425,7 @@ type UIIconProps struct {
 type UICanvasOp struct {
 	Kind   string    `json:"kind"`            // "rect", "line", "stroke_path", "image", "text"
 	Token  string    `json:"token,omitempty"` // "", "ink", "blue_ink", "muted", "paper", "ground", "accent", "field_support", "warning", "danger", "scrim"
+	Color  string    `json:"color,omitempty"` // optional "#RRGGBB" or "#RRGGBBAA" artwork color (not for "image")
 	X      float64   `json:"x,omitempty"`
 	Y      float64   `json:"y,omitempty"`
 	W      float64   `json:"w,omitempty"`
@@ -442,7 +443,9 @@ type UICanvasProps struct {
 	Src           string       `json:"src,omitempty"` // optional background "asset:<name>"
 	Interactive   bool         `json:"interactive,omitempty"`
 	BrushToken    string       `json:"brush_token,omitempty"` // "", "ink", "blue_ink", "danger", "accent", "paper"
+	BrushColor    string       `json:"brush_color,omitempty"` // optional "#RRGGBB" or "#RRGGBBAA" live stroke/rubber-band color
 	BrushWidth    float64      `json:"brush_width,omitempty"`
+	DragMode      string       `json:"drag_mode,omitempty"` // "", "stroke", "rect", "ellipse", "line", "arrow"
 	Eraser        bool         `json:"eraser,omitempty"`
 	Surface       string       `json:"surface,omitempty"` // "", "paper", "ground"
 	BorderWidth   int          `json:"border_width,omitempty"`
@@ -774,7 +777,8 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 	case UINodeCanvas:
 		p, err := DecodeProps[UICanvasProps](n)
 		if err != nil || p.Width <= 0 || p.Width > 8192 || p.Height <= 0 || p.Height > 8192 ||
-			!finite64(p.BrushWidth) || p.BrushWidth < 0 || p.BrushWidth > 64 ||
+			!finite64(p.BrushWidth) || p.BrushWidth < 0 || p.BrushWidth > 128 ||
+			!validCanvasHexColor(p.BrushColor) ||
 			p.BorderWidth < 0 || p.BorderWidth > 16 ||
 			p.Shadow[0] < 0 || p.Shadow[0] > 32 || p.Shadow[1] < 0 || p.Shadow[1] > 32 ||
 			(p.BindVideo != "" && !uiNodeIDPattern.MatchString(p.BindVideo)) ||
@@ -784,6 +788,11 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 			!finite64(p.BindMax) || p.BindMax < 0 || p.BindMax > 86400*7 ||
 			(p.BindMax > 0 && p.BindMax < p.BindMin) ||
 			p.PlayheadWidth < 0 || p.PlayheadWidth > 24 {
+			return ErrUITree
+		}
+		switch p.DragMode {
+		case "", "stroke", "rect", "ellipse", "line", "arrow":
+		default:
 			return ErrUITree
 		}
 		switch p.Surface {
@@ -822,6 +831,12 @@ func validateUICanvasOp(op UICanvasOp) error {
 	switch op.Token {
 	case "", "ink", "blue_ink", "muted", "paper", "ground", "accent", "field_support", "warning", "danger", "scrim":
 	default:
+		return ErrUITree
+	}
+	if !validCanvasHexColor(op.Color) {
+		return ErrUITree
+	}
+	if op.Kind == "image" && op.Color != "" {
 		return ErrUITree
 	}
 	if !finite64(op.X) || !finite64(op.Y) || !finite64(op.W) || !finite64(op.H) || !finite64(op.Width) ||
@@ -986,6 +1001,22 @@ func validColorToken(tok string) bool {
 	default:
 		return false
 	}
+}
+
+func validCanvasHexColor(s string) bool {
+	if s == "" {
+		return true
+	}
+	if (len(s) != 7 && len(s) != 9) || s[0] != '#' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func validBorderToken(tok string) bool {
