@@ -59,3 +59,20 @@ func TestServeCancellationAndEOF(t *testing.T) {
 		t.Fatal("server did not stop at EOF")
 	}
 }
+
+func TestServeNilAndProtocolRegressions(t *testing.T) {
+	id := InitializeResult{Protocol: Protocol, PluginID: "org.example.echo", Version: "1.0.0"}
+	if err := Serve(nil, nil, nil, id, nil); err == nil {
+		t.Fatal("expected Serve with nil args to return error")
+	}
+	if err := ServeLive(nil, nil, nil, id, nil, nil); err == nil {
+		t.Fatal("expected ServeLive with nil args to return error")
+	}
+	var nilSess *UISession
+	if err := nilSess.Render(UITree{Rev: 1, Root: UINode{ID: "r", Kind: UINodeColumn}}); err == nil {
+		t.Fatal("expected nil UISession.Render to return error")
+	}
+	if nilSess.AssetsDir() != "" || nilSess.SharedToolsDir() != "" {
+		t.Fatal("expected empty strings from nil UISession getters")
+	}
+}

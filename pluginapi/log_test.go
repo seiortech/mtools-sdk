@@ -221,3 +221,101 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	return s.w.Write(p)
 }
+
+func TestRedactionAndLogHardeningRegressions(t *testing.T) {
+	// Sensitive key variants
+	for _, k := range []string{"api-key", "private-key", "passphrase", "jwt", "oauth", "clientSecret", "user_password"} {
+		if !IsSensitiveKey(k) {
+			t.Fatalf("expected IsSensitiveKey(%q) == true", k)
+		}
+	}
+
+	// RedactURL fail-closed behavior & non-URL preservation
+	if got := RedactURL("ftp://user:pass@example.com/file"); got != "[REDACTED_URL]" {
+		t.Fatalf("expected ftp:// to fail closed, got %q", got)
+	}
+	if got := RedactURL("https:///path-only"); got != "[REDACTED_URL]" {
+		t.Fatalf("expected empty host to fail closed, got %q", got)
+	}
+	if got := RedactURL("http://[::1"); got != "[REDACTED_URL]" {
+		t.Fatalf("expected malformed URL to fail closed, got %q", got)
+	}
+	if got := RedactURL("asset:preview.png"); got != "asset:preview.png" {
+		t.Fatalf("expected asset: ref untouched, got %q", got)
+	}
+
+	// RedactString: OSC escape, IPv6, asset:/file:/tmp, JSON/quoted/camelCase/Cookie secrets
+	msg := "\x1b]0;window title\x07\x1b[38;5;196mfail\x1b[0m " +
+		`"api_key": "sk-12345", 'token':'tok-999', user_password=pw1 clientSecret=sec2 ` +
+		`api-key=ak3 private-key=pk4 passphrase=pp5 jwt=jj6 oauth=oo7 ` +
+		`https://[::1]:8443/v?secret=1 (https://example.com/a) [https://example.com/b] ` +
+		`asset:thumb.png file:/tmp/out.txt ` +
+		"Cookie: sid=abc; theme=dark"
+	got := RedactString(msg)
+	for _, leak := range []string{"\x1b", "window title", "sk-12345", "tok-999", "pw1", "sec2", "ak3", "pk4", "pp5", "jj6", "oo7", "secret=1", "sid=abc", "theme=dark"} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("RedactString leaked %q in %q", leak, got)
+		}
+	}
+	for _, keep := range []string{"https://[::1]:8443/v?[redacted]", "(https://example.com/a)", "[https://example.com/b]", "asset:thumb.png", "file:/tmp/out.txt"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("RedactString lost %q in %q", keep, got)
+		}
+	}
+
+	// Tool redaction, long sensitive key before truncation, WithGroup("").WithAttrs(Group("", ...)), depth cap
+	var buf bytes.Buffer
+	longSensitiveKey := strings.Repeat("x", 60) + "_secret_suffix"
+	l := NewLogger(&buf, &LogHandlerOptions{
+		Level: slog.LevelDebug,
+		Tool:  ToolID("https://user:pass@example.com/tool?token=1"),
+	}).WithGroup("g").With(slog.Group("", slog.String(longSensitiveKey, "top-secret"), slog.String("ok", "val")))
+
+	// Deeply nested group > 16 levels should be capped safely
+	deep := slog.String("deep_leaf", "v")
+	for range 20 {
+		deep = slog.Group("sub", deep)
+	}
+	l.Info("hello", deep)
+
+	entry, ok := DecodeLogEntry(buf.Bytes())
+	if !ok {
+		t.Fatalf("DecodeLogEntry failed: %s", buf.String())
+	}
+	if strings.Contains(string(entry.Tool), "user:pass") || strings.Contains(string(entry.Tool), "token=1") {
+		t.Fatalf("Tool not redacted: %q", entry.Tool)
+	}
+	if entry.Attrs["g.ok"] != "val" {
+		t.Fatalf("expected g.ok=val, got %+v", entry.Attrs)
+	}
+	foundTruncatedRedacted := false
+	for k, v := range entry.Attrs {
+		if strings.HasPrefix(k, "g."+strings.Repeat("x", 10)) && v == "[REDACTED]" {
+			foundTruncatedRedacted = true
+		}
+		if strings.Contains(k, "deep_leaf") {
+			t.Fatalf("expected deep_leaf beyond maxLogGroupDepth to be dropped, got %q", k)
+		}
+	}
+	if !foundTruncatedRedacted {
+		t.Fatalf("expected truncated long sensitive key to be redacted, attrs=%+v", entry.Attrs)
+	}
+
+	// DecodeLogEntry: post-redaction empty check & tool redaction
+	rawJSON := `{"v":1,"mtools_log":"1","ts":"2026-01-01T00:00:00Z","level":"info","msg":"\x1b[31m\x1b[0m"}`
+	if _, ok := DecodeLogEntry([]byte(rawJSON)); ok {
+		t.Fatal("expected message that redacts to empty with no attrs to be rejected")
+	}
+
+	// encodeBoundedLogEntry: empty message with oversize attrs gets "[truncated]" and clears Tool in last resort
+	var tinyBuf bytes.Buffer
+	tinyLogger := NewLogger(&tinyBuf, &LogHandlerOptions{MaxLineBytes: 150, Tool: "my-long-tool-name"})
+	tinyLogger.Info("", "big", strings.Repeat("a", 300))
+	if tinyBuf.Len() > 150 {
+		t.Fatalf("expected <= 150 bytes, got %d: %s", tinyBuf.Len(), tinyBuf.String())
+	}
+	tinyEntry, ok := DecodeLogEntry(tinyBuf.Bytes())
+	if !ok || tinyEntry.Message == "" {
+		t.Fatalf("expected valid non-empty truncated entry, got ok=%v entry=%+v", ok, tinyEntry)
+	}
+}

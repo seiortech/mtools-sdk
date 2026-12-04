@@ -9,10 +9,11 @@ import (
 )
 
 var (
-	ansiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
-	urlPattern        = regexp.MustCompile(`(?:https?|wss?)://[^\s"'<>]+`)
-	authHeaderPattern = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}`)
-	kvSecretPattern   = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|cookie|authorization|access[_-]?token|refresh[_-]?token|private[_-]?key|credential)\s*([:=])\s*[^\s,;'"&]+`)
+	ansiEscapePattern   = regexp.MustCompile(`(?:\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))`)
+	urlPattern          = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s"'<>]+`)
+	authHeaderPattern   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{4,}`)
+	kvSecretPattern     = regexp.MustCompile(`(?i)(["']?\b[a-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|passphrase|jwt|oauth|authorization|credential)\b["']?)(\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"&\r\n]+)`)
+	cookieHeaderPattern = regexp.MustCompile(`(?i)\b((?:set-)?cookie)(\s*[:=]\s*)[^\r\n]+`)
 )
 
 // IsSensitiveKey reports whether a log attribute key likely holds credentials,
@@ -32,7 +33,12 @@ func IsSensitiveKey(key string) bool {
 		"auth",
 		"apikey",
 		"api_key",
+		"api-key",
 		"private_key",
+		"private-key",
+		"passphrase",
+		"jwt",
+		"oauth",
 		"credential",
 		"bearer",
 		"session",
@@ -46,20 +52,26 @@ func IsSensitiveKey(key string) bool {
 }
 
 // RedactURL strips userinfo, query parameters, and fragments from http(s)/ws(s)
-// URLs so tokens or signed URLs are never persisted in logs.
+// URLs so tokens or signed URLs are never persisted in logs. Any string
+// containing "://" that fails to parse, has an empty host, or uses another
+// scheme fails closed to "[REDACTED_URL]".
 func RedactURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
 	}
+	hasScheme := strings.Contains(trimmed, "://")
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Host == "" {
+		if hasScheme {
+			return "[REDACTED_URL]"
+		}
 		return raw
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "http", "https", "ws", "wss":
 	default:
-		return raw
+		return "[REDACTED_URL]"
 	}
 	hasQuery := u.RawQuery != "" || u.ForceQuery
 	u.User = nil
@@ -110,16 +122,36 @@ func RedactString(s string) string {
 	}
 
 	clean = urlPattern.ReplaceAllStringFunc(clean, func(match string) string {
-		if strings.HasSuffix(match, "?[redacted]") {
-			return match
+		// Preserve trailing punctuation that is commonly adjacent to prose URLs,
+		// while keeping balanced brackets/parens (e.g. IPv6 literals or ?[redacted]).
+		trimmed := match
+		trimming := true
+		for trimming && len(trimmed) > 0 {
+			switch trimmed[len(trimmed)-1] {
+			case '.', ',', ';':
+				trimmed = trimmed[:len(trimmed)-1]
+			case ')':
+				if strings.Count(trimmed, ")") > strings.Count(trimmed, "(") {
+					trimmed = trimmed[:len(trimmed)-1]
+				} else {
+					trimming = false
+				}
+			case ']':
+				if strings.Count(trimmed, "]") > strings.Count(trimmed, "[") {
+					trimmed = trimmed[:len(trimmed)-1]
+				} else {
+					trimming = false
+				}
+			default:
+				trimming = false
+			}
 		}
-		// Preserve trailing punctuation that is commonly adjacent to prose URLs.
-		trimmed := strings.TrimRight(match, ".,);]")
 		suffix := match[len(trimmed):]
 		return RedactURL(trimmed) + suffix
 	})
 	clean = authHeaderPattern.ReplaceAllString(clean, "$1 [REDACTED]")
 	clean = kvSecretPattern.ReplaceAllString(clean, "$1$2[REDACTED]")
+	clean = cookieHeaderPattern.ReplaceAllString(clean, "$1$2[REDACTED]")
 	return clean
 }
 

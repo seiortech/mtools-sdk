@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
+	"slices"
 
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
@@ -29,7 +31,7 @@ var (
 // run in a worker; callers must bound concurrent inspections as well.
 type VerifiedBundle struct {
 	archive  []byte
-	manifest []byte
+	manifest pluginapi.Manifest
 	digest   string
 	key      string
 }
@@ -37,15 +39,39 @@ type VerifiedBundle struct {
 // Manifest returns a fresh copy; callers cannot mutate the verified identity,
 // inventory, or capabilities by editing maps/slices returned during review.
 func (b *VerifiedBundle) Manifest() pluginapi.Manifest {
-	m, _ := pluginapi.DecodeManifest(b.manifest)
-	return m
+	if b == nil {
+		return pluginapi.Manifest{}
+	}
+	out := b.manifest
+	out.Capabilities = slices.Clone(b.manifest.Capabilities)
+	out.Tools = slices.Clone(b.manifest.Tools)
+	out.Files = maps.Clone(b.manifest.Files)
+	return out
 }
 
 // Digest binds approval to the exact inspected archive, not a mutable file path.
-func (b *VerifiedBundle) Digest() string { return b.digest }
+func (b *VerifiedBundle) Digest() string {
+	if b == nil {
+		return ""
+	}
+	return b.digest
+}
 
 // Fingerprint returns the hex-encoded SHA-256 digest of the publisher public key.
-func (b *VerifiedBundle) Fingerprint() string { return b.key }
+func (b *VerifiedBundle) Fingerprint() string {
+	if b == nil {
+		return ""
+	}
+	return b.key
+}
+
+// ArchiveSize returns the byte length of the verified ZIP archive.
+func (b *VerifiedBundle) ArchiveSize() int {
+	if b == nil {
+		return 0
+	}
+	return len(b.archive)
+}
 
 // ArchiveBytes returns a copy of the verified ZIP archive bytes.
 func (b *VerifiedBundle) ArchiveBytes() []byte {
@@ -152,7 +178,12 @@ func InspectBundle(ctx context.Context, source io.Reader, platform string) (*Ver
 	}
 	digest := sha256.Sum256(data)
 	fingerprint, _ := m.Publisher.Fingerprint()
-	return &VerifiedBundle{data, manifest, hex.EncodeToString(digest[:]), fingerprint}, nil
+	return &VerifiedBundle{
+		archive:  data,
+		manifest: m,
+		digest:   hex.EncodeToString(digest[:]),
+		key:      fingerprint,
+	}, nil
 }
 
 func checkZIPDirectory(data []byte) error {

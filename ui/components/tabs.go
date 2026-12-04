@@ -14,6 +14,9 @@ func Tabs(c *ui.Context, key string, selected *int, labels ...string) {
 // TabsWithChange renders Bauhaus block tabs using ui.TabsBase and runs onChange
 // when the user selects a different tab (after MyGo applies the bound index).
 func TabsWithChange(c *ui.Context, key string, selected *int, onChange func(), labels ...string) {
+	if c == nil {
+		return
+	}
 	if selected == nil {
 		var zero int
 		selected = &zero

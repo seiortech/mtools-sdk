@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -47,6 +48,11 @@ type SharedToolSpec struct {
 
 	// CheckPATH enables exec.LookPath fallback for CLI executables.
 	CheckPATH bool
+
+	// CheckSiblings enables scanning sibling plugin directories under
+	// plugins_data_root. Disabled by default so plugins only inspect siblings
+	// when explicitly requested.
+	CheckSiblings bool
 }
 
 // SharedToolsProvider gives plugin developers a single, testable interface to
@@ -93,24 +99,25 @@ func NewSharedTools(settings map[string]string) SharedToolsProvider {
 }
 
 func newSharedToolsWithLookPath(settings map[string]string, lookPath func(string) (string, error)) *sharedTools {
+	cleanAbs := func(raw string) string {
+		p := strings.TrimSpace(raw)
+		if p == "" || !filepath.IsAbs(p) {
+			return ""
+		}
+		return filepath.Clean(p)
+	}
 	var sharedDir, pluginDataDir, pluginsDataRoot string
 	if settings != nil {
-		sharedDir = strings.TrimSpace(settings[SettingSharedToolsDir])
-		pluginDataDir = strings.TrimSpace(settings[SettingPluginDataDir])
-		pluginsDataRoot = strings.TrimSpace(settings[SettingPluginsDataRoot])
+		sharedDir = settings[SettingSharedToolsDir]
+		pluginDataDir = settings[SettingPluginDataDir]
+		pluginsDataRoot = settings[SettingPluginsDataRoot]
 	}
-	if sharedDir == "" {
-		sharedDir = strings.TrimSpace(os.Getenv(EnvSharedToolsDir))
+	if strings.TrimSpace(sharedDir) == "" {
+		sharedDir = os.Getenv(EnvSharedToolsDir)
 	}
-	if sharedDir != "" {
-		sharedDir = filepath.Clean(sharedDir)
-	}
-	if pluginDataDir != "" {
-		pluginDataDir = filepath.Clean(pluginDataDir)
-	}
-	if pluginsDataRoot != "" {
-		pluginsDataRoot = filepath.Clean(pluginsDataRoot)
-	}
+	sharedDir = cleanAbs(sharedDir)
+	pluginDataDir = cleanAbs(pluginDataDir)
+	pluginsDataRoot = cleanAbs(pluginsDataRoot)
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
@@ -148,7 +155,7 @@ func (t *sharedTools) SharedCacheDir(cacheName, fallbackDataDir string) string {
 	if t != nil && t.sharedDir != "" {
 		return filepath.Join(t.sharedDir, ".cache", name)
 	}
-	if fb := strings.TrimSpace(fallbackDataDir); fb != "" {
+	if fb := strings.TrimSpace(fallbackDataDir); fb != "" && filepath.IsAbs(fb) {
 		return filepath.Join(filepath.Clean(fb), name)
 	}
 	return ""
@@ -159,8 +166,8 @@ func (t *sharedTools) Resolve(explicitPath string, spec SharedToolSpec) (string,
 		return "", false
 	}
 	// 1. Explicit user override in plugin settings
-	if p := strings.TrimSpace(explicitPath); p != "" {
-		if isRegularNonEmptyFile(p) {
+	if p := strings.TrimSpace(explicitPath); p != "" && filepath.IsAbs(p) {
+		if isValidToolFile(p, spec.IsExecutable) {
 			return filepath.Clean(p), true
 		}
 	}
@@ -190,7 +197,7 @@ func (t *sharedTools) Resolve(explicitPath string, spec SharedToolSpec) (string,
 			} else {
 				cand = filepath.Join(dir, sub, name)
 			}
-			if isRegularNonEmptyFile(cand) {
+			if isValidToolFile(cand, spec.IsExecutable) {
 				return cand, true
 			}
 		}
@@ -209,19 +216,25 @@ func (t *sharedTools) Resolve(explicitPath string, spec SharedToolSpec) (string,
 
 	// 4. Legacy explicit paths and directories
 	for _, lp := range spec.LegacyPaths {
-		if p := strings.TrimSpace(lp); p != "" && isRegularNonEmptyFile(p) {
+		if p := strings.TrimSpace(lp); p != "" && filepath.IsAbs(p) && isValidToolFile(p, spec.IsExecutable) {
 			return filepath.Clean(p), true
 		}
 	}
 	for _, ld := range spec.LegacyDirs {
-		if p, found := checkDir(strings.TrimSpace(ld)); found {
-			return p, true
+		if d := strings.TrimSpace(ld); d != "" && filepath.IsAbs(d) {
+			if p, found := checkDir(filepath.Clean(d)); found {
+				return p, true
+			}
 		}
 	}
 
 	// 5. Sibling plugin directories under plugins_data_root/*
-	if t.pluginsDataRoot != "" {
+	if spec.CheckSiblings && t.pluginsDataRoot != "" {
 		if entries, err := os.ReadDir(t.pluginsDataRoot); err == nil {
+			var ownInfo os.FileInfo
+			if t.pluginDataDir != "" {
+				ownInfo, _ = os.Stat(t.pluginDataDir)
+			}
 			names := make([]string, 0, len(entries))
 			for _, e := range entries {
 				if e.IsDir() {
@@ -233,6 +246,11 @@ func (t *sharedTools) Resolve(explicitPath string, spec SharedToolSpec) (string,
 				sibling := filepath.Join(t.pluginsDataRoot, dirName)
 				if sibling == t.pluginDataDir {
 					continue
+				}
+				if ownInfo != nil {
+					if sibInfo, err := os.Stat(sibling); err == nil && os.SameFile(ownInfo, sibInfo) {
+						continue
+					}
 				}
 				if p, found := checkDir(sibling); found {
 					return p, true
@@ -272,7 +290,9 @@ func sanitizeSingleSegment(s string) (string, bool) {
 	if s == "" || s == "." || s == ".." {
 		return "", false
 	}
-	if strings.ContainsAny(s, `/\`) || strings.ContainsRune(s, 0) {
+	if strings.ContainsAny(s, `/\:`) || strings.ContainsRune(s, 0) ||
+		strings.ContainsFunc(s, unicode.IsControl) || filepath.VolumeName(s) != "" ||
+		isWindowsReservedName(s) {
 		return "", false
 	}
 	return s, true
@@ -280,19 +300,29 @@ func sanitizeSingleSegment(s string) (string, bool) {
 
 func sanitizeRelativeSubdir(s string) (string, bool) {
 	s = strings.TrimSpace(s)
-	if s == "" || filepath.IsAbs(s) || strings.ContainsRune(s, 0) {
+	if s == "" || filepath.IsAbs(s) || filepath.VolumeName(s) != "" ||
+		strings.ContainsRune(s, ':') || strings.ContainsRune(s, 0) ||
+		strings.ContainsFunc(s, unicode.IsControl) {
 		return "", false
 	}
-	clean := filepath.Clean(s)
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", false
+	norm := strings.ReplaceAll(s, `\`, `/`)
+	parts := strings.Split(norm, "/")
+	for i, part := range parts {
+		seg, ok := sanitizeSingleSegment(part)
+		if !ok {
+			return "", false
+		}
+		parts[i] = seg
 	}
-	return clean, true
+	return filepath.Join(parts...), true
 }
 
-func isRegularNonEmptyFile(path string) bool {
+func isValidToolFile(path string, isExecutable bool) bool {
 	info, err := os.Stat(path)
-	if err != nil || info.IsDir() || info.Size() == 0 {
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return false
+	}
+	if isExecutable && runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
 		return false
 	}
 	return true

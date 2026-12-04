@@ -3,7 +3,9 @@ package job
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -156,4 +158,198 @@ func TestQueueError(t *testing.T) {
 	if rec.Error != expectedErr.Error() {
 		t.Errorf("expected error %q, got %q", expectedErr.Error(), rec.Error)
 	}
+}
+
+func TestQueueGetRecordConcurrentWithProgressAndImmutability(t *testing.T) {
+	q := NewQueue(1, nil)
+	done := make(chan struct{})
+	id := q.Enqueue("test", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			for i := 0; i < 250; i++ {
+				progress(Progress{
+					Done:    float64(i + 1),
+					Total:   250,
+					LogLine: fmt.Sprintf("line-%d", i),
+				})
+			}
+			close(done)
+			return Result{Outputs: []string{"/out/a"}, Summary: "ok"}, nil
+		},
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			rec, ok := q.GetRecord(id)
+			if ok {
+				if len(rec.Logs) > 0 {
+					rec.Logs[0] = "mutated"
+				}
+				if len(rec.Result.Outputs) > 0 {
+					rec.Result.Outputs[0] = "mutated"
+				}
+				if rec.EndedAt != nil {
+					*rec.EndedAt = time.Time{}
+				}
+				if rec.Status == StatusSucceeded {
+					return
+				}
+			}
+			select {
+			case <-done:
+				// keep polling until StatusSucceeded
+			default:
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	wg.Wait()
+
+	finalRec, ok := q.GetRecord(id)
+	if !ok || finalRec.Status != StatusSucceeded {
+		t.Fatalf("expected StatusSucceeded, got %+v", finalRec)
+	}
+	if len(finalRec.Logs) != 200 {
+		t.Fatalf("expected 200 capped logs, got %d", len(finalRec.Logs))
+	}
+	if finalRec.Logs[0] != "line-50" {
+		t.Fatalf("expected first retained log line-50, got %q", finalRec.Logs[0])
+	}
+	if len(finalRec.Result.Outputs) != 1 || finalRec.Result.Outputs[0] != "/out/a" {
+		t.Fatalf("expected unmutated outputs, got %+v", finalRec.Result.Outputs)
+	}
+}
+
+func TestQueueSubscriberCallsGetRecordWithoutDeadlock(t *testing.T) {
+	q := NewQueue(1, nil)
+	var jobID atomic.Value
+	seen := make(chan JobStatus, 10)
+	unsub := q.Subscribe(func() {
+		v := jobID.Load()
+		if v == nil {
+			return
+		}
+		if rec, ok := q.GetRecord(v.(JobID)); ok {
+			select {
+			case seen <- rec.Status:
+			default:
+			}
+		}
+	})
+	defer unsub()
+
+	ready := make(chan struct{})
+	id := q.Enqueue("test", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			<-ready
+			progress(Progress{Done: 1, Total: 2, LogLine: "step"})
+			return Result{Summary: "done"}, nil
+		},
+	})
+	jobID.Store(id)
+	close(ready)
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case st := <-seen:
+			if st == StatusSucceeded {
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for subscriber to observe StatusSucceeded")
+		}
+	}
+}
+
+func TestQueueTerminalOnlyEviction(t *testing.T) {
+	q := NewQueue(2, nil)
+	q.maxHistory = 2
+
+	release := make(chan struct{})
+	running1 := q.Enqueue("t1", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			<-release
+			return Result{Summary: "1"}, nil
+		},
+	})
+	running2 := q.Enqueue("t2", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			<-release
+			return Result{Summary: "2"}, nil
+		},
+	})
+	// Third job is queued; none of the 3 are terminal so none should be evicted.
+	queued3 := q.Enqueue("t3", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			return Result{Summary: "3"}, nil
+		},
+	})
+
+	for _, id := range []JobID{running1, running2, queued3} {
+		if _, ok := q.GetRecord(id); !ok {
+			t.Fatalf("expected non-terminal job %s to be retained", id)
+		}
+	}
+
+	close(release)
+	for _, id := range []JobID{running1, running2, queued3} {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if rec, ok := q.GetRecord(id); ok && rec.Status == StatusSucceeded {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// Enqueue another job; now terminal jobs should be evicted down to maxHistory.
+	fourth := q.Enqueue("t4", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			return Result{Summary: "4"}, nil
+		},
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if rec, ok := q.GetRecord(fourth); ok && rec.Status == StatusSucceeded {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if _, ok := q.GetRecord(running1); ok {
+		t.Fatalf("expected oldest terminal job %s to be evicted", running1)
+	}
+}
+
+func TestQueuePanicSlotRecovery(t *testing.T) {
+	q := NewQueue(1, nil)
+
+	panicID := q.Enqueue("panic", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			panic("boom")
+		},
+	})
+	nextID := q.Enqueue("next", dummyJob{
+		runFn: func(ctx context.Context, progress func(Progress)) (Result, error) {
+			return Result{Summary: "recovered"}, nil
+		},
+	})
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		r1, ok1 := q.GetRecord(panicID)
+		r2, ok2 := q.GetRecord(nextID)
+		if ok1 && ok2 && r1.Status == StatusFailed && r2.Status == StatusSucceeded {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	r1, _ := q.GetRecord(panicID)
+	r2, _ := q.GetRecord(nextID)
+	t.Fatalf("expected panic job Failed and next job Succeeded, got panic=%v (%s) next=%v", r1.Status, r1.Error, r2.Status)
 }

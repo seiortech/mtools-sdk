@@ -1,10 +1,12 @@
 package main
 
 import (
+	"archive/zip"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/seiortech/mtools-sdk/pluginapi"
@@ -133,5 +135,136 @@ func TestMtoolsPluginCLI(t *testing.T) {
 
 	if err := runVerify([]string{"-bundle", bundleOverrideZip}); err != nil {
 		t.Fatalf("verify override: %v", err)
+	}
+}
+
+func TestRunPackDeterministicMultiExecSurfacesAndTraversal(t *testing.T) {
+	tmp := t.TempDir()
+	keyDir := filepath.Join(tmp, "nested", "keys")
+	if err := runKeygen([]string{"-out", keyDir}); err != nil {
+		t.Fatalf("keygen nested out: %v", err)
+	}
+	keyPriv := filepath.Join(keyDir, "key.priv")
+
+	pluginDir := filepath.Join(tmp, "plugin")
+	if err := os.MkdirAll(filepath.Join(pluginDir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pluginDir, "assets"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "bin", "main"), []byte("main"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "bin", "helper"), []byte("helper"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "assets", "note.txt"), []byte("note"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := pluginapi.Manifest{
+		Schema:       1,
+		ID:           "com.example.multi",
+		Name:         "Multi Exec",
+		Version:      "1.0.0",
+		Platform:     runtime.GOOS + "-" + runtime.GOARCH,
+		Publisher:    pluginapi.Publisher{Name: "Tester"},
+		Capabilities: []pluginapi.Capability{pluginapi.Process},
+		Entry:        pluginapi.Entry{Kind: "sidecar", Path: "bin/main", Protocol: pluginapi.Protocol},
+		Tools:        []pluginapi.Tool{{ID: "multi", Name: "Multi", Category: "Examples"}},
+		Files: map[string]pluginapi.FileInfo{
+			"bin/main":        {Executable: true},
+			"bin/helper":      {Executable: true},
+			"assets/note.txt": {Executable: false},
+		},
+	}
+	mBytes, _ := json.Marshal(m)
+	manifestPath := filepath.Join(pluginDir, "manifest.json")
+	if err := os.WriteFile(manifestPath, mBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outZip := filepath.Join(tmp, "multi.zip")
+	if err := runPack([]string{
+		"-manifest", manifestPath,
+		"-key", keyPriv,
+		"-out", outZip,
+	}); err != nil {
+		t.Fatalf("pack multi: %v", err)
+	}
+
+	zr, err := zip.OpenReader(outZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+
+	var names []string
+	modes := make(map[string]os.FileMode)
+	for _, f := range zr.File {
+		names = append(names, f.Name)
+		modes[f.Name] = f.Mode().Perm()
+	}
+	wantOrder := []string{"SIGNATURE", "assets/note.txt", "bin/helper", "bin/main", "manifest.json"}
+	if !slices.Equal(names, wantOrder) {
+		t.Fatalf("zip entry order = %v, want %v", names, wantOrder)
+	}
+	if modes["bin/main"] != 0755 || modes["bin/helper"] != 0755 {
+		t.Fatalf("expected 0755 for executables, got main=%o helper=%o", modes["bin/main"], modes["bin/helper"])
+	}
+	if modes["assets/note.txt"] != 0644 || modes["manifest.json"] != 0644 || modes["SIGNATURE"] != 0644 {
+		t.Fatalf("expected 0644 for non-executables, got %+v", modes)
+	}
+	if err := runVerify([]string{"-bundle", outZip}); err != nil {
+		t.Fatalf("verify multi: %v", err)
+	}
+
+	// Explicit missing -surfaces must fail.
+	if err := runPack([]string{
+		"-manifest", manifestPath,
+		"-key", keyPriv,
+		"-surfaces", filepath.Join(tmp, "missing-surfaces.json"),
+		"-out", filepath.Join(tmp, "should-fail.zip"),
+	}); err == nil {
+		t.Fatalf("expected error for missing explicit -surfaces")
+	}
+
+	// Path traversal in manifest.Files must fail before ReadFile.
+	badManifest := m
+	badManifest.Files = map[string]pluginapi.FileInfo{
+		"bin/main":       {Executable: true},
+		"../secret.txt":  {Executable: false},
+	}
+	badBytes, _ := json.Marshal(badManifest)
+	badPath := filepath.Join(pluginDir, "bad-manifest.json")
+	if err := os.WriteFile(badPath, badBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runPack([]string{
+		"-manifest", badPath,
+		"-key", keyPriv,
+		"-out", filepath.Join(tmp, "bad.zip"),
+	}); err == nil {
+		t.Fatalf("expected error for path traversal in manifest.Files")
+	}
+
+	// Reserved metadata path (case-insensitive) in manifest.Files must fail.
+	reservedManifest := m
+	reservedManifest.Files = map[string]pluginapi.FileInfo{
+		"bin/main":  {Executable: true},
+		"signature": {Executable: false},
+	}
+	resBytes, _ := json.Marshal(reservedManifest)
+	resPath := filepath.Join(pluginDir, "reserved-manifest.json")
+	if err := os.WriteFile(resPath, resBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runPack([]string{
+		"-manifest", resPath,
+		"-key", keyPriv,
+		"-out", filepath.Join(tmp, "reserved.zip"),
+	}); err == nil {
+		t.Fatalf("expected error for reserved metadata path in manifest.Files")
 	}
 }

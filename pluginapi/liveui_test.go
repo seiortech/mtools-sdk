@@ -664,3 +664,99 @@ func TestLiveUIDepth32WireRoundTripAndStrictShape(t *testing.T) {
 		t.Fatalf("expected ErrUITree for case-aliased props, got %v", err)
 	}
 }
+
+func TestLiveUIHardeningRegressions(t *testing.T) {
+	toProps := func(v any) map[string]json.RawMessage {
+		raw, _ := json.Marshal(v)
+		var out map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+
+	// Canvas op: "line" keeps H, "text" keeps Width (font size), mismatched fields rejected.
+	validCanvas := UITree{
+		Rev: 1,
+		Root: UINode{
+			ID: "c", Kind: UINodeCanvas,
+			Props: toProps(UICanvasProps{
+				Width: 400, Height: 200,
+				Ops: []UICanvasOp{
+					{Kind: "line", Token: "ink", X: 0, Y: 10, W: 100, H: 10, Width: 2},
+					{Kind: "text", Token: "ink", X: 5, Y: 5, Width: 14, Text: "hi"},
+				},
+			}),
+		},
+	}
+	if err := validCanvas.Validate(); err != nil {
+		t.Fatalf("expected valid line(H) and text(Width) canvas ops, got %v", err)
+	}
+
+	badOps := []UICanvasOp{
+		{Kind: "rect", Token: "ink", W: 10, H: 10, Text: "nope"},
+		{Kind: "stroke_path", Token: "ink", X: 1, Points: []float64{0, 0, 10, 10}},
+		{Kind: "image", Src: "asset:a.png", Token: "ink"},
+		{Kind: "text", Token: "ink", Text: "hi", W: 10},
+		{Kind: "rect", Token: "ink", X: 100000, W: 10, H: 10},
+	}
+	for i, op := range badOps {
+		tr := UITree{Rev: 1, Root: UINode{ID: "c", Kind: UINodeCanvas, Props: toProps(UICanvasProps{Width: 100, Height: 100, Ops: []UICanvasOp{op}})}}
+		if err := tr.Validate(); !errors.Is(err, ErrUITree) {
+			t.Fatalf("badOps[%d]: expected ErrUITree, got %v", i, err)
+		}
+	}
+
+	// BindVideo pointing to mounted non-video node or self rejected; unmounted allowed.
+	badBind := UITree{
+		Rev: 1,
+		Root: UINode{
+			ID: "col", Kind: UINodeColumn,
+			Children: []UINode{
+				{ID: "lbl", Kind: UINodeText, Props: toProps(UITextProps{Text: "0:00", BindVideoTime: "col"})},
+			},
+		},
+	}
+	if err := badBind.Validate(); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected ErrUITree for BindVideoTime pointing to mounted column, got %v", err)
+	}
+	selfBind := UITree{
+		Rev: 1,
+		Root: UINode{ID: "lbl", Kind: UINodeText, Props: toProps(UITextProps{Text: "0:00", BindVideoTime: "lbl"})},
+	}
+	if err := selfBind.Validate(); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected ErrUITree for self-binding BindVideoTime, got %v", err)
+	}
+
+	// Button mutual exclusion, icon_only without label/tooltip, relative shell_path
+	badButtons := []UIButtonProps{
+		{Label: "Both", Action: "a", HostAction: "open_app_settings"},
+		{Icon: "play", IconOnly: true},
+		{Label: "Open", ShellAction: "open", ShellPath: "relative/file.txt"},
+	}
+	for i, bp := range badButtons {
+		tr := UITree{Rev: 1, Root: UINode{ID: "b", Kind: UINodeButton, Props: toProps(bp)}}
+		if err := tr.Validate(); !errors.Is(err, ErrUITree) {
+			t.Fatalf("badButtons[%d]: expected ErrUITree, got %v", i, err)
+		}
+	}
+
+	// Split collapsed allows Size < Min, non-collapsed rejects Size < Min
+	collapsedSplit := UITree{
+		Rev: 1,
+		Root: UINode{
+			ID: "s", Kind: UINodeSplit,
+			Props: toProps(UISplitProps{Size: 0, Min: 100, Max: 400, Collapsed: true}),
+			Children: []UINode{
+				{ID: "a", Kind: UINodeColumn},
+				{ID: "b", Kind: UINodeColumn},
+			},
+		},
+	}
+	if err := collapsedSplit.Validate(); err != nil {
+		t.Fatalf("expected collapsed split with Size=0 < Min=100 to be valid, got %v", err)
+	}
+	expandedSplit := collapsedSplit
+	expandedSplit.Root.Props = toProps(UISplitProps{Size: 50, Min: 100, Max: 400, Collapsed: false})
+	if err := expandedSplit.Validate(); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected non-collapsed split with Size < Min to fail, got %v", err)
+	}
+}

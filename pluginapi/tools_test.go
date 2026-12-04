@@ -57,16 +57,21 @@ func TestSharedToolsProviderInterface(t *testing.T) {
 
 	// Nothing installed yet -> not found
 	spec := SharedToolSpec{
-		FileName:   "pdfium.wasm",
-		LegacyDirs: []string{legacyDir},
+		FileName:      "pdfium.wasm",
+		LegacyDirs:    []string{legacyDir},
+		CheckSiblings: true,
 	}
 	if _, ok := p.Resolve("", spec); ok {
 		t.Fatal("expected Resolve to return false when nothing exists")
 	}
 
-	// 5. Sibling plugin auto-detect
+	// 5. Sibling plugin auto-detect (disabled by default, enabled with CheckSiblings: true)
 	siblingWasm := filepath.Join(siblingData, "pdfium.wasm")
 	writeDummyFile(t, siblingWasm)
+	noSiblingSpec := SharedToolSpec{FileName: "pdfium.wasm", LegacyDirs: []string{legacyDir}}
+	if got, ok := p.Resolve("", noSiblingSpec); ok {
+		t.Fatalf("expected sibling scan disabled by default, got %q", got)
+	}
 	if got, ok := p.Resolve("", spec); !ok || got != siblingWasm {
 		t.Fatalf("expected sibling auto-detect %q, got %q (ok=%v)", siblingWasm, got, ok)
 	}
@@ -157,5 +162,48 @@ func TestSharedToolsIgnoresEmptyFilesAndDirectories(t *testing.T) {
 	p := NewSharedTools(map[string]string{SettingSharedToolsDir: sharedDir})
 	if got, ok := p.Resolve(emptyFile, SharedToolSpec{FileName: "pdfium.wasm"}); ok {
 		t.Fatalf("expected false for empty file and directory, got %q", got)
+	}
+}
+
+func TestSharedToolsHardeningRegressions(t *testing.T) {
+	root := t.TempDir()
+	sharedDir := filepath.Join(root, "tools")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relative paths in settings/specs must be ignored.
+	relTools := NewSharedTools(map[string]string{
+		SettingSharedToolsDir:  "relative/tools",
+		SettingPluginDataDir:   "relative/data",
+		SettingPluginsDataRoot: "relative/root",
+	})
+	if relTools.SharedToolsDir() != "" {
+		t.Fatalf("expected relative sharedDir to be rejected, got %q", relTools.SharedToolsDir())
+	}
+	if got := relTools.SharedCacheDir("cache", "relative/fallback"); got != "" {
+		t.Fatalf("expected relative fallbackDataDir to be rejected, got %q", got)
+	}
+
+	// Non-executable file rejected when IsExecutable is true (on non-Windows).
+	nonExec := filepath.Join(sharedDir, "yt-dlp")
+	if err := os.WriteFile(nonExec, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p := NewSharedTools(map[string]string{SettingSharedToolsDir: sharedDir})
+	if runtime.GOOS != "windows" {
+		if got, ok := p.Resolve("", SharedToolSpec{FileName: "yt-dlp", IsExecutable: true}); ok {
+			t.Fatalf("expected non-executable file to be rejected, got %q", got)
+		}
+	}
+
+	// Reserved names, colons, backslashes in subdirs rejected.
+	for _, bad := range []string{"CON", "c:foo", "a\\..\\b", "foo\x00bar"} {
+		if got := p.SharedToolPath(bad, false); got != "" {
+			t.Fatalf("expected SharedToolPath(%q) == \"\", got %q", bad, got)
+		}
+	}
+	if _, valid := sanitizeRelativeSubdir(`models\..\evil`); valid {
+		t.Fatal("expected backslash traversal subdir to be rejected")
 	}
 }

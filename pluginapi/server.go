@@ -41,12 +41,11 @@ func (f InspectorFunc) Inspect(ctx context.Context, p InspectParams) (InspectRes
 // output must be protocol-only and must not block forever (the host closes it
 // on termination). Any diagnostics belong on stderr, never output.
 func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity InitializeResult, runner Runner) error {
-	if err := identity.Validate(); err != nil || runner == nil {
+	if ctx == nil || input == nil || output == nil || identity.Validate() != nil || runner == nil {
 		return ErrProtocol
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer input.Close()
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	// Cancel and close input before waiting for the action and reader.
@@ -163,8 +162,11 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 				}
 				initialized = true
 			case MethodInspect:
+				if !initialized || m.ID == 0 {
+					return ErrProtocol
+				}
 				inspector, ok := runner.(Inspector)
-				if !initialized || !ok || m.ID == 0 {
+				if !ok {
 					if err := reply(m.ID, nil, &RPCError{Code: -32601, Message: "Method not found"}); err != nil {
 						return err
 					}
@@ -190,6 +192,9 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 						}
 					}()
 					res, err := inspector.Inspect(WithLogger(ctx, inspLogger), p)
+					if err == nil {
+						err = res.Validate()
+					}
 					if err != nil {
 						inspLogger.Error("inspect failed", "err", RedactString(err.Error()))
 					}
@@ -211,7 +216,11 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 				actionCtx, actionCancel := context.WithCancel(WithLogger(ctx, runLogger))
 				activeID, activeCancel = p.JobID, actionCancel
 				workers.Go(func() {
+					var actionDone bool
 					defer func() {
+						writeMu.Lock()
+						actionDone = true
+						writeMu.Unlock()
 						if r := recover(); r != nil {
 							runLogger.Error("plugin action panicked", "panic", RedactString(fmt.Sprint(r)))
 							completed <- completion{m.ID, RunResult{}, errors.New("action panicked")}
@@ -219,9 +228,6 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 					}()
 					runLogger.Debug("action started", "action", p.Action)
 					emit := func(progress Progress) error {
-						if err := actionCtx.Err(); err != nil {
-							return err
-						}
 						if err := progress.Validate(p.JobID); err != nil {
 							return err
 						}
@@ -229,9 +235,20 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 						if err != nil {
 							return ErrProtocol
 						}
-						return write(Message{JSONRPC: "2.0", Method: MethodProgress, Params: raw})
+						writeMu.Lock()
+						defer writeMu.Unlock()
+						if actionDone {
+							return ErrProtocol
+						}
+						if err := actionCtx.Err(); err != nil {
+							return err
+						}
+						return WriteMessage(output, Message{JSONRPC: "2.0", Method: MethodProgress, Params: raw})
 					}
 					result, err := runner.Run(actionCtx, p, emit)
+					writeMu.Lock()
+					actionDone = true
+					writeMu.Unlock()
 					if err == nil {
 						err = actionCtx.Err()
 					}

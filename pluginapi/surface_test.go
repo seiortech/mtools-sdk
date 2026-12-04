@@ -228,3 +228,97 @@ func FuzzDecodeSurfaces(f *testing.F) {
 		}
 	})
 }
+
+func TestSurfaceValidationHardeningRegressions(t *testing.T) {
+	m := validManifest()
+	m.Capabilities = []Capability{Process, FilesRead, FilesWrite}
+
+	baseDoc := func() SurfaceDocument {
+		return SurfaceDocument{
+			Schema: 1,
+			Tools: []ToolSurface{{
+				ID: "echo",
+				Fields: []SurfaceField{
+					{ID: "url", Kind: "text", Label: "URL", Required: true},
+					{ID: "mode", Kind: "select", Label: "Mode", Default: "a", Options: []SurfaceOption{{Label: "A", Value: "a"}, {Label: "B", Value: "b"}}},
+					{ID: "tags", Kind: "chips", Label: "Tags", Default: "t1,t2", Options: []SurfaceOption{{Label: "T1", Value: "t1"}, {Label: "T2", Value: "t2"}}},
+					{ID: "dyn", Kind: "select", Label: "Dyn", Dynamic: true},
+					{ID: "flag", Kind: "toggle", Label: "Flag"},
+					{ID: "out", Kind: "directory", Label: "Out", Default: "~/foo..bar"},
+				},
+				Actions: []SurfaceAction{
+					{ID: "run", Label: "Run", Inputs: []string{"url", "mode", "tags", "dyn", "flag", "out"}},
+				},
+			}},
+		}
+	}
+
+	d := baseDoc()
+	if err := d.Validate(m); err != nil {
+		t.Fatalf("expected valid doc with clean ~/foo..bar and chips default, got %v", err)
+	}
+	if _, err := d.Tools[0].Inputs("run", map[string][]string{
+		"url":  {"https://example.com"},
+		"dyn":  {"anything"},
+		"flag": {""},
+		"out":  {"~/foo..bar"},
+	}); err != nil {
+		t.Fatalf("expected dynamic option, empty optional toggle, and ~/foo..bar to succeed, got %v", err)
+	}
+
+	// VisibleWhen cycle rejected
+	cyc := baseDoc()
+	cyc.Tools[0].Fields[0].VisibleWhen = &SurfaceCondition{Field: "mode", Equals: "a"}
+	cyc.Tools[0].Fields[1].VisibleWhen = &SurfaceCondition{Field: "url", Equals: "x"}
+	if err := cyc.Validate(m); !errors.Is(err, ErrSurface) {
+		t.Fatalf("expected ErrSurface for VisibleWhen cycle, got %v", err)
+	}
+
+	// VisibleWhen both Equals and NotEquals rejected
+	both := baseDoc()
+	both.Tools[0].Fields[0].VisibleWhen = &SurfaceCondition{Field: "mode", Equals: "a", NotEquals: "b"}
+	if err := both.Validate(m); !errors.Is(err, ErrSurface) {
+		t.Fatalf("expected ErrSurface for VisibleWhen both Equals and NotEquals, got %v", err)
+	}
+
+	// Duplicate field within same section rejected
+	dupSec := baseDoc()
+	dupSec.Tools[0].Sections = []SurfaceSection{{ID: "s1", Layout: "vertical", Fields: []string{"url", "url"}}}
+	if err := dupSec.Validate(m); !errors.Is(err, ErrSurface) {
+		t.Fatalf("expected ErrSurface for duplicate field within section, got %v", err)
+	}
+
+	// Reserved setting key rejected
+	resSet := baseDoc()
+	resSet.Tools[0].Settings = []SurfaceField{{ID: "shared_tools_dir", Kind: "text", Label: "Shared"}}
+	if err := resSet.Validate(m); !errors.Is(err, ErrSurface) {
+		t.Fatalf("expected ErrSurface for reserved setting key, got %v", err)
+	}
+
+	// Localhost helper InstallURL rejected
+	badHelper := baseDoc()
+	badHelper.Tools[0].Helpers = []SurfaceHelper{{ID: "h1", Name: "H1", InstallURL: "https://127.0.0.1/install"}}
+	if err := badHelper.Validate(m); !errors.Is(err, ErrSurface) {
+		t.Fatalf("expected ErrSurface for loopback InstallURL, got %v", err)
+	}
+
+	// Required multi-select rejects blank entry
+	reqMulti := baseDoc()
+	reqMulti.Tools[0].Fields[2].Required = true
+	if _, err := reqMulti.Tools[0].Inputs("run", map[string][]string{
+		"url":  {"https://example.com"},
+		"tags": {"t1", " "},
+	}); err == nil {
+		t.Fatal("expected error for blank entry in required multi-select")
+	}
+
+	// Traversal in directory input rejected
+	for _, badDir := range []string{"~/../etc", "~/a//b", "~/a/", "~/./b", `~/a\b`} {
+		if _, err := d.Tools[0].Inputs("run", map[string][]string{
+			"url": {"https://example.com"},
+			"out": {badDir},
+		}); err == nil {
+			t.Fatalf("expected error for invalid directory %q", badDir)
+		}
+	}
+}

@@ -19,6 +19,14 @@ type LiveUI interface {
 	Event(ctx context.Context, event UIEvent, session *UISession) error
 }
 
+// LiveUICloser is an optional interface a LiveUI implementation may implement
+// to release resources when the session closes. Close is invoked at most once.
+type LiveUICloser interface {
+	Close(ctx context.Context) error
+}
+
+var errLiveEventPanic = errors.New("live UI event panicked")
+
 // UISession lets a LiveUI plugin push updated UI trees, locate its private
 // asset directory ($MTOOLS_UI_ASSETS), and access the host's shared tools
 // directory and cross-plugin binary resolver.
@@ -74,12 +82,18 @@ func (s *UISession) setLogger(l *slog.Logger) {
 // AssetsDir returns the host-provided private directory for image assets
 // referenced as "asset:<name>".
 func (s *UISession) AssetsDir() string {
+	if s == nil {
+		return ""
+	}
 	return s.assets
 }
 
 // SharedTools returns the SharedToolsProvider for this session, backed by the
 // host-forwarded settings from ui.open and $MTOOLS_SHARED_TOOLS_DIR.
 func (s *UISession) SharedTools() SharedToolsProvider {
+	if s == nil {
+		return NewSharedTools(nil)
+	}
 	s.metaMu.Lock()
 	st := s.sharedTools
 	s.metaMu.Unlock()
@@ -92,10 +106,16 @@ func (s *UISession) SharedTools() SharedToolsProvider {
 // SharedToolsDir returns the effective default shared tools directory
 // configured by the user in App Settings (default: <PathUserData>/tools).
 func (s *UISession) SharedToolsDir() string {
+	if s == nil {
+		return ""
+	}
 	return s.SharedTools().SharedToolsDir()
 }
 
 func (s *UISession) setSharedTools(st SharedToolsProvider) {
+	if s == nil {
+		return
+	}
 	s.metaMu.Lock()
 	s.sharedTools = st
 	s.metaMu.Unlock()
@@ -105,7 +125,7 @@ func (s *UISession) setSharedTools(st SharedToolsProvider) {
 // tree.Rev is 0, Render assigns the next monotonic revision; otherwise tree.Rev
 // must be strictly greater than any previously sent revision.
 func (s *UISession) Render(tree UITree) error {
-	if s == nil {
+	if s == nil || s.write == nil {
 		return ErrProtocol
 	}
 	s.renderMu.Lock()
@@ -133,6 +153,9 @@ func (s *UISession) Render(tree UITree) error {
 }
 
 func (s *UISession) openAndReply(id uint64, tree UITree, reply func(uint64, any, *RPCError) error) (UITree, error) {
+	if s == nil || reply == nil {
+		return UITree{}, ErrProtocol
+	}
 	s.renderMu.Lock()
 	defer s.renderMu.Unlock()
 	if s.opened {
@@ -157,12 +180,11 @@ func (s *UISession) openAndReply(id uint64, tree UITree, reply func(uint64, any,
 // ServeLive runs a jsonrpc-stdio-v1 sidecar that supports both standard
 // action execution (Runner / Inspector) and Live UI sessions (LiveUI).
 func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, identity InitializeResult, runner Runner, live LiveUI) error {
-	if err := identity.Validate(); err != nil || live == nil {
+	if ctx == nil || input == nil || output == nil || identity.Validate() != nil || live == nil {
 		return ErrProtocol
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	defer input.Close()
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	defer func() { cancel(); input.Close() }()
@@ -235,6 +257,20 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 	inspectDone := make(chan inspectCompletion, 4)
 	initialized := false
 	uiOpened := false
+	var closeOnce sync.Once
+	closeLive := func() {
+		if !uiOpened {
+			return
+		}
+		closer, ok := live.(LiveUICloser)
+		if !ok {
+			return
+		}
+		closeOnce.Do(func() {
+			callLiveClose(WithLogger(ctx, session.Logger()), closer, session)
+		})
+	}
+	defer closeLive()
 	var activeID string
 	var activeCancel context.CancelFunc
 	defer func() {
@@ -312,6 +348,13 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 				}
 				tree, err = session.openAndReply(m.ID, tree, reply)
 				if err != nil {
+					if errors.Is(err, ErrUITree) {
+						scopedLogger.Error("live UI tree invalid", "err", RedactString(err.Error()))
+						if rerr := reply(m.ID, nil, &RPCError{Code: -32000, Message: "UI open failed"}); rerr != nil {
+							return rerr
+						}
+						continue
+					}
 					return err
 				}
 				scopedLogger.Debug("live UI opened", "rev", tree.Rev)
@@ -323,17 +366,24 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 				}
 				if err := callLiveEvent(WithLogger(ctx, session.Logger()), live, ev, session); err != nil {
 					session.Logger().Error("live UI event failed", "node", ev.Node, "kind", ev.Kind, "err", RedactString(err.Error()))
-					return err
+					if isFatalLiveEventError(err) {
+						return err
+					}
 				}
 			case MethodUIClose:
-				if !initialized || m.ID != 0 {
+				var p UICloseParams
+				if !initialized || m.ID != 0 || DecodePayload(m.Params, &p) != nil || p.Validate() != nil {
 					return ErrProtocol
 				}
+				closeLive()
 				session.Logger().Debug("live UI closed")
 				return nil
 			case MethodInspect:
+				if !initialized || m.ID == 0 {
+					return ErrProtocol
+				}
 				inspector, ok := runner.(Inspector)
-				if !initialized || !ok || m.ID == 0 {
+				if !ok {
 					if err := reply(m.ID, nil, &RPCError{Code: -32601, Message: "Method not found"}); err != nil {
 						return err
 					}
@@ -359,6 +409,9 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 						}
 					}()
 					res, err := inspector.Inspect(WithLogger(ctx, inspLogger), p)
+					if err == nil {
+						err = res.Validate()
+					}
 					if err != nil {
 						inspLogger.Error("inspect failed", "err", RedactString(err.Error()))
 					}
@@ -368,9 +421,17 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 					}
 				})
 			case MethodRun:
+				if !initialized || activeID != "" || m.ID == 0 {
+					return ErrProtocol
+				}
+				if runner == nil {
+					if err := reply(m.ID, nil, &RPCError{Code: -32601, Message: "Method not found"}); err != nil {
+						return err
+					}
+					continue
+				}
 				var p RunParams
-				if !initialized || runner == nil || activeID != "" || m.ID == 0 ||
-					DecodePayload(m.Params, &p) != nil || p.Validate() != nil {
+				if DecodePayload(m.Params, &p) != nil || p.Validate() != nil {
 					return ErrProtocol
 				}
 				if p.Settings[SettingLogLevel] != "" {
@@ -380,7 +441,11 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 				actionCtx, actionCancel := context.WithCancel(WithLogger(ctx, runLogger))
 				activeID, activeCancel = p.JobID, actionCancel
 				workers.Go(func() {
+					var actionDone bool
 					defer func() {
+						writeMu.Lock()
+						actionDone = true
+						writeMu.Unlock()
 						if r := recover(); r != nil {
 							runLogger.Error("plugin action panicked", "panic", RedactString(fmt.Sprint(r)))
 							completed <- completion{m.ID, RunResult{}, errors.New("action panicked")}
@@ -388,9 +453,6 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 					}()
 					runLogger.Debug("action started", "action", p.Action)
 					emit := func(progress Progress) error {
-						if err := actionCtx.Err(); err != nil {
-							return err
-						}
 						if err := progress.Validate(p.JobID); err != nil {
 							return err
 						}
@@ -398,9 +460,20 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 						if err != nil {
 							return ErrProtocol
 						}
-						return write(Message{JSONRPC: "2.0", Method: MethodProgress, Params: raw})
+						writeMu.Lock()
+						defer writeMu.Unlock()
+						if actionDone {
+							return ErrProtocol
+						}
+						if err := actionCtx.Err(); err != nil {
+							return err
+						}
+						return WriteMessage(output, Message{JSONRPC: "2.0", Method: MethodProgress, Params: raw})
 					}
 					result, err := runner.Run(actionCtx, p, emit)
+					writeMu.Lock()
+					actionDone = true
+					writeMu.Unlock()
 					if err == nil {
 						err = actionCtx.Err()
 					}
@@ -457,8 +530,29 @@ func callLiveEvent(ctx context.Context, live LiveUI, ev UIEvent, s *UISession) (
 	defer func() {
 		if r := recover(); r != nil {
 			s.Logger().Error("live UI event panicked", "node", ev.Node, "kind", ev.Kind, "panic", RedactString(fmt.Sprint(r)))
-			err = errors.New("live UI event panicked")
+			err = errLiveEventPanic
 		}
 	}()
 	return live.Event(ctx, ev, s)
+}
+
+func isFatalLiveEventError(err error) bool {
+	return errors.Is(err, errLiveEventPanic) ||
+		errors.Is(err, ErrProtocol) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, io.ErrShortWrite)
+}
+
+func callLiveClose(ctx context.Context, closer LiveUICloser, s *UISession) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.Logger().Error("live UI close panicked", "panic", RedactString(fmt.Sprint(r)))
+		}
+	}()
+	if err := closer.Close(ctx); err != nil {
+		s.Logger().Error("live UI close failed", "err", RedactString(err.Error()))
+	}
 }

@@ -31,6 +31,9 @@ type AsciiParticle struct {
 
 // Update steps physics: repelling away from touch, spring pulling to origin, and friction dampening.
 func (p *AsciiParticle) Update(touchX, touchY float32, touched bool, repelRadius, repelPower float32) bool {
+	if p == nil {
+		return true
+	}
 	if touched {
 		dx := p.X - touchX
 		dy := p.Y - touchY
@@ -82,6 +85,9 @@ type AsciiLogoState struct {
 }
 
 func (s *AsciiLogoState) init(width, height float32) {
+	if s == nil {
+		return
+	}
 	s.W = width
 	s.H = height
 
@@ -133,6 +139,12 @@ func (s *AsciiLogoState) init(width, height float32) {
 
 // AsciiLogo renders interactive repelling ASCII art "MTOOLS".
 func AsciiLogo(c *ui.Context, st *AsciiLogoState) ui.Element {
+	if c == nil {
+		return ui.Element{}
+	}
+	if st == nil {
+		st = &AsciiLogoState{}
+	}
 	box := ui.Box(c).
 		Key("mtools_ascii_logo").
 		Height(140).
@@ -143,6 +155,9 @@ func AsciiLogo(c *ui.Context, st *AsciiLogoState) ui.Element {
 	px, py, over := box.PointerPosition()
 
 	return box.Draw(func(p *ui.Painter, r ui.Rect) {
+		if p == nil {
+			return
+		}
 		if st.Particles == nil || st.W != r.W || st.H != r.H {
 			st.init(r.W, r.H)
 		}
@@ -152,6 +167,9 @@ func AsciiLogo(c *ui.Context, st *AsciiLogoState) ui.Element {
 
 		moving := false
 		for _, pt := range st.Particles {
+			if pt == nil {
+				continue
+			}
 			if !reduceMotion {
 				settled := pt.Update(px, py, over, repelRadius, repelPower)
 				if !settled {

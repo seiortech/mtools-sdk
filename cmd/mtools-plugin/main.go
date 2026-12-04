@@ -14,9 +14,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strings"
 
 	"github.com/seiortech/mtools-sdk/bundle"
 	"github.com/seiortech/mtools-sdk/pluginapi"
@@ -60,6 +63,10 @@ func runKeygen(args []string) error {
 	outDir := fs.String("out", ".", "Directory to write key files")
 	_ = fs.Parse(args)
 
+	if err := os.MkdirAll(*outDir, 0700); err != nil {
+		return fmt.Errorf("create output directory: %w", err)
+	}
+
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return fmt.Errorf("generate keypair: %w", err)
@@ -96,6 +103,13 @@ func runPack(args []string) error {
 	platform := fs.String("platform", "", "Target platform, e.g. darwin-arm64 (defaults to manifest or host)")
 	outFile := fs.String("out", "", "Output zip file path (required)")
 	_ = fs.Parse(args)
+
+	surfacesExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "surfaces" {
+			surfacesExplicit = true
+		}
+	})
 
 	if *outFile == "" {
 		return errors.New("-out is required")
@@ -142,6 +156,9 @@ func runPack(args []string) error {
 	if m.Entry.Path == "" {
 		m.Entry.Path = "bin/tool"
 	}
+	if err := validPayloadPath(m.Entry.Path); err != nil {
+		return err
+	}
 	if m.Files == nil {
 		m.Files = make(map[string]pluginapi.FileInfo)
 	}
@@ -168,10 +185,13 @@ func runPack(args []string) error {
 
 	// Check declared files and compute hashes
 	for relPath, info := range m.Files {
+		if err := validPayloadPath(relPath); err != nil {
+			return err
+		}
 		if relPath == pluginapi.SurfaceFile || (*binPath != "" && relPath == m.Entry.Path) {
 			continue
 		}
-		fullPath := filepath.Join(baseDir, relPath)
+		fullPath := filepath.Join(baseDir, filepath.FromSlash(relPath))
 		data, err := os.ReadFile(fullPath)
 		if err != nil {
 			return fmt.Errorf("read declared payload %s: %w", relPath, err)
@@ -210,7 +230,12 @@ func runPack(args []string) error {
 
 	// Check optional surfaces.json
 	if *surfacesPath != "" {
-		if sData, err := os.ReadFile(*surfacesPath); err == nil {
+		sData, err := os.ReadFile(*surfacesPath)
+		if err != nil {
+			if surfacesExplicit || !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("read surfaces %s: %w", *surfacesPath, err)
+			}
+		} else {
 			sum := sha256.Sum256(sData)
 			m.Files[pluginapi.SurfaceFile] = pluginapi.FileInfo{
 				SHA256:     hex.EncodeToString(sum[:]),
@@ -251,13 +276,14 @@ func runPack(args []string) error {
 		return flate.NewWriter(out, flate.BestCompression)
 	})
 
-	for name, data := range payloads {
+	for _, name := range slices.Sorted(maps.Keys(payloads)) {
+		data := payloads[name]
 		header := &zip.FileHeader{
 			Name:   name,
 			Method: zip.Deflate,
 		}
 		header.SetMode(0644)
-		if name == m.Entry.Path {
+		if info, ok := m.Files[name]; ok && info.Executable {
 			header.SetMode(0755)
 		}
 		w, err := zw.CreateHeader(header)
@@ -280,6 +306,17 @@ func runPack(args []string) error {
 	}
 
 	fmt.Printf("Created signed bundle: %s\n", *outFile)
+	return nil
+}
+
+func validPayloadPath(relPath string) error {
+	if !pluginapi.ValidBundlePath(relPath) {
+		return fmt.Errorf("invalid bundle path %q", relPath)
+	}
+	lower := strings.ToLower(relPath)
+	if lower == "manifest.json" || lower == "signature" {
+		return fmt.Errorf("reserved metadata path %q cannot be used as payload", relPath)
+	}
 	return nil
 }
 

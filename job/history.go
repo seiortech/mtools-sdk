@@ -2,10 +2,13 @@ package job
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
 )
+
+const maxHistoryFileBytes = 16 << 20 // 16 MiB
 
 // HistoryRecord defines the minimal contract for an item stored in HistoryStore.
 type HistoryRecord interface {
@@ -43,23 +46,67 @@ func (s *HistoryStore[T]) load() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	data, err := os.ReadFile(s.filePath)
+	f, err := os.Open(s.filePath)
 	if err != nil {
 		return
 	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxHistoryFileBytes+1))
+	if err != nil || int64(len(data)) > maxHistoryFileBytes {
+		return
+	}
+
 	var loaded []T
 	if err := json.Unmarshal(data, &loaded); err == nil {
+		if loaded == nil {
+			loaded = make([]T, 0)
+		}
+		if len(loaded) > s.limit {
+			loaded = loaded[:s.limit]
+		}
 		s.items = loaded
 	}
 }
 
 func (s *HistoryStore[T]) saveLocked() error {
-	_ = os.MkdirAll(filepath.Dir(s.filePath), 0755)
+	dir := filepath.Dir(s.filePath)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
 	data, err := json.MarshalIndent(s.items, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(s.filePath, data, 0644)
+
+	f, err := os.CreateTemp(dir, ".history-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, s.filePath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // All returns a copy of history items, newest first.

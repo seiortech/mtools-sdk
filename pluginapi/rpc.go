@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"path/filepath"
 	"reflect"
 	"unicode/utf8"
 )
@@ -285,7 +286,7 @@ func (p RunParams) Validate() error {
 }
 
 func (p InspectParams) Validate() error {
-	if !localIDPattern.MatchString(string(p.Tool)) {
+	if !localIDPattern.MatchString(string(p.Tool)) || p.Inputs == nil {
 		return ErrProtocol
 	}
 	if p.Action != "" && !localIDPattern.MatchString(p.Action) {
@@ -319,6 +320,10 @@ func (p InspectParams) Validate() error {
 			return ErrProtocol
 		}
 	}
+	raw, err := json.Marshal(p)
+	if err != nil || len(raw)+128 > MaxMessageBytes {
+		return ErrProtocol
+	}
 	return nil
 }
 
@@ -326,13 +331,52 @@ func (r InspectResult) Validate() error {
 	if len(r.Fields) > 64 || len(r.Metadata) > 64 || len(r.HelperStatus) > 16 || len(r.Logs) > 512 {
 		return ErrProtocol
 	}
-	if len(r.CommandPreview) > 8192 || !textOK(r.Error, 512, false) {
+	for key, f := range r.Fields {
+		if !localIDPattern.MatchString(key) || len(f.Options) > 512 ||
+			!textOK(f.Value, 1024, false) || !textOK(f.Info, 1024, false) {
+			return ErrProtocol
+		}
+		for _, opt := range f.Options {
+			if !textOK(opt.Label, 256, true) || !textOK(opt.Value, 1024, true) || !textOK(opt.Meta, 128, false) {
+				return ErrProtocol
+			}
+		}
+	}
+	for key, val := range r.Metadata {
+		if !localIDPattern.MatchString(key) || !textOK(val, 2048, false) {
+			return ErrProtocol
+		}
+	}
+	if r.Preview != nil {
+		if !textOK(r.Preview.Title, 512, false) || !textOK(r.Preview.Subtitle, 512, false) || len(r.Preview.Meta) > 256 {
+			return ErrProtocol
+		}
+		for _, m := range r.Preview.Meta {
+			if !textOK(m, 512, false) {
+				return ErrProtocol
+			}
+		}
+		if r.Preview.ThumbnailURL != "" && !validHTTPSURL(r.Preview.ThumbnailURL, 2048) {
+			return ErrProtocol
+		}
+	}
+	if !textOK(r.CommandPreview, 8192, false) || !textOK(r.Error, 512, false) {
 		return ErrProtocol
+	}
+	for key, hs := range r.HelperStatus {
+		if !localIDPattern.MatchString(key) || !textOK(hs.Path, 1024, false) ||
+			!textOK(hs.Version, 128, false) || !textOK(hs.Message, 512, false) {
+			return ErrProtocol
+		}
 	}
 	for _, l := range r.Logs {
 		if !textOK(l, 2048, false) {
 			return ErrProtocol
 		}
+	}
+	raw, err := json.Marshal(r)
+	if err != nil || len(raw)+128 > MaxMessageBytes {
+		return ErrProtocol
 	}
 	return nil
 }
@@ -353,9 +397,13 @@ func (r RunResult) Validate(jobID string) error {
 		return ErrProtocol
 	}
 	for _, output := range r.Outputs {
-		if !textOK(output, 8192, true) {
+		if !textOK(output, 8192, true) || !filepath.IsAbs(output) || filepath.Clean(output) != output {
 			return ErrProtocol
 		}
+	}
+	raw, err := json.Marshal(r)
+	if err != nil || len(raw)+128 > MaxMessageBytes {
+		return ErrProtocol
 	}
 	return nil
 }

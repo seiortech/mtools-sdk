@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -108,7 +109,6 @@ func NewQueue(concurrency int, onUpdate func()) *Queue {
 // Enqueue adds a job to the queue and starts processing if workers are available.
 func (q *Queue) Enqueue(tool string, j Job) JobID {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 
 	id := JobID(fmt.Sprintf("job_%d_%d", time.Now().UnixMilli(), q.idGen.Add(1)))
 	item := &jobItem{
@@ -123,14 +123,28 @@ func (q *Queue) Enqueue(tool string, j Job) JobID {
 
 	q.records[id] = item
 	q.history = append(q.history, id)
-	if len(q.history) > q.maxHistory {
-		old := q.history[0]
-		q.history = q.history[1:]
-		delete(q.records, old)
+	for len(q.history) > q.maxHistory {
+		evicted := false
+		for i, oldID := range q.history {
+			oldItem := q.records[oldID]
+			if oldItem == nil || oldItem.record.Status == StatusSucceeded || oldItem.record.Status == StatusFailed || oldItem.record.Status == StatusCanceled {
+				delete(q.records, oldID)
+				copy(q.history[i:], q.history[i+1:])
+				q.history[len(q.history)-1] = ""
+				q.history = q.history[:len(q.history)-1]
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			break
+		}
 	}
 
 	q.scheduleLocked()
-	q.notifyLocked()
+	listeners := q.snapshotListenersLocked()
+	q.mu.Unlock()
+	invokeListeners(listeners)
 
 	return id
 }
@@ -138,10 +152,10 @@ func (q *Queue) Enqueue(tool string, j Job) JobID {
 // Cancel terminates a running or queued job.
 func (q *Queue) Cancel(id JobID) bool {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 
 	item, ok := q.records[id]
 	if !ok {
+		q.mu.Unlock()
 		return false
 	}
 
@@ -149,17 +163,22 @@ func (q *Queue) Cancel(id JobID) bool {
 		now := time.Now()
 		item.record.Status = StatusCanceled
 		item.record.EndedAt = &now
-		q.notifyLocked()
+		listeners := q.snapshotListenersLocked()
+		q.mu.Unlock()
+		invokeListeners(listeners)
 		return true
 	}
 
 	if item.record.Status == StatusRunning && item.cancel != nil {
 		item.record.Progress.Message = "Canceling..."
 		item.cancel()
-		q.notifyLocked()
+		listeners := q.snapshotListenersLocked()
+		q.mu.Unlock()
+		invokeListeners(listeners)
 		return true
 	}
 
+	q.mu.Unlock()
 	return false
 }
 
@@ -172,7 +191,14 @@ func (q *Queue) GetRecord(id JobID) (JobRecord, bool) {
 	if !ok {
 		return JobRecord{}, false
 	}
-	return item.record, true
+	rec := item.record
+	rec.Logs = slices.Clone(item.record.Logs)
+	rec.Result.Outputs = slices.Clone(item.record.Result.Outputs)
+	if item.record.EndedAt != nil {
+		ended := *item.record.EndedAt
+		rec.EndedAt = &ended
+	}
+	return rec, true
 }
 
 func (q *Queue) scheduleLocked() {
@@ -191,7 +217,7 @@ func (q *Queue) scheduleLocked() {
 		item.cancel = cancel
 		item.record.Status = StatusRunning
 
-		go q.runWorker(item, ctx)
+		go q.runWorker(item, ctx, cancel)
 
 		if q.activeCount >= q.concurrency {
 			break
@@ -199,50 +225,98 @@ func (q *Queue) scheduleLocked() {
 	}
 }
 
-func (q *Queue) runWorker(item *jobItem, ctx context.Context) {
-	progressCallback := func(p Progress) {
-		q.mu.Lock()
-		item.record.Progress = p
-		if p.LogLine != "" {
-			item.record.Logs = append(item.record.Logs, p.LogLine)
-			if len(item.record.Logs) > 200 {
-				item.record.Logs = item.record.Logs[len(item.record.Logs)-200:]
-			}
-		}
-		q.notifyLocked()
-		q.mu.Unlock()
-	}
+func (q *Queue) runWorker(item *jobItem, ctx context.Context, cancel context.CancelFunc) {
+	defer cancel()
 
-	res, err := item.job.Run(ctx, progressCallback)
+	var (
+		res      Result
+		err      error
+		panicked any
+	)
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				panicked = r
+			}
+		}()
+		if item.job == nil {
+			err = errors.New("nil job")
+			return
+		}
+		res, err = item.job.Run(ctx, func(p Progress) {
+			q.mu.Lock()
+			if item.record.Status != StatusRunning {
+				q.mu.Unlock()
+				return
+			}
+			item.record.Progress = p
+			if p.LogLine != "" {
+				item.record.Logs = append(item.record.Logs, p.LogLine)
+				if len(item.record.Logs) > 200 {
+					extra := len(item.record.Logs) - 200
+					copy(item.record.Logs, item.record.Logs[extra:])
+					clear(item.record.Logs[200:])
+					item.record.Logs = item.record.Logs[:200]
+				}
+			}
+			listeners := q.snapshotListenersLocked()
+			q.mu.Unlock()
+			invokeListeners(listeners)
+		})
+	}()
 
 	q.mu.Lock()
-	defer q.mu.Unlock()
-
 	now := time.Now()
 	item.record.EndedAt = &now
+	item.cancel = nil
 	q.activeCount--
 
-	if err != nil {
+	switch {
+	case panicked != nil:
+		item.record.Status = StatusFailed
+		item.record.Error = fmt.Sprintf("job panicked: %v", panicked)
+	case err != nil:
 		if errors.Is(err, context.Canceled) || errors.Is(err, ErrCanceled) {
 			item.record.Status = StatusCanceled
 		} else {
 			item.record.Status = StatusFailed
 			item.record.Error = err.Error()
 		}
-	} else {
+	default:
 		item.record.Status = StatusSucceeded
+		res.Outputs = slices.Clone(res.Outputs)
 		item.record.Result = res
 	}
 
 	q.scheduleLocked()
-	q.notifyLocked()
+	listeners := q.snapshotListenersLocked()
+	q.mu.Unlock()
+	invokeListeners(listeners)
 }
 
-func (q *Queue) notifyLocked() {
+func (q *Queue) snapshotListenersLocked() []func() {
+	n := len(q.subscribers)
 	if q.onUpdate != nil {
-		q.onUpdate()
+		n++
+	}
+	if n == 0 {
+		return nil
+	}
+	listeners := make([]func(), 0, n)
+	if q.onUpdate != nil {
+		listeners = append(listeners, q.onUpdate)
 	}
 	for _, fn := range q.subscribers {
+		if fn != nil {
+			listeners = append(listeners, fn)
+		}
+	}
+	return listeners
+}
+
+func invokeListeners(listeners []func()) {
+	for _, fn := range listeners {
 		fn()
 	}
 }

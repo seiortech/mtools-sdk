@@ -155,3 +155,55 @@ func FuzzDecodeRPC(f *testing.F) {
 		}
 	})
 }
+
+func TestRPCValidationRegressions(t *testing.T) {
+	// InspectParams: nil Inputs rejected
+	if err := (InspectParams{Tool: "echo"}).Validate(); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("expected ErrProtocol for nil InspectParams.Inputs, got %v", err)
+	}
+
+	// InspectResult: duplicate option labels allowed (playlists), invalid fields/URLs/paths rejected
+	okInspect := InspectResult{
+		Fields: map[string]InspectFieldUpdate{
+			"items": {
+				Options: []SurfaceOption{
+					{Label: "Track", Value: "v1"},
+					{Label: "Track", Value: "v2"},
+				},
+				Value: "v1",
+			},
+		},
+		Preview: &InspectPreview{
+			Title:        "Playlist",
+			ThumbnailURL: "https://i.ytimg.com/vi/abc/hqdefault.jpg",
+		},
+		HelperStatus: map[string]HelperStatus{
+			"ytdlp": {Found: true, Path: "/usr/local/bin/yt-dlp", Version: "2026.1.1"},
+		},
+	}
+	if err := okInspect.Validate(); err != nil {
+		t.Fatalf("expected valid InspectResult, got %v", err)
+	}
+
+	badInspects := []InspectResult{
+		{Fields: map[string]InspectFieldUpdate{"BAD": {}}},
+		{Fields: map[string]InspectFieldUpdate{"f": {Options: []SurfaceOption{{Label: "", Value: "v"}}}}},
+		{Metadata: map[string]string{"BAD": "v"}},
+		{Preview: &InspectPreview{ThumbnailURL: "https://localhost/thumb.jpg"}},
+		{CommandPreview: "echo \x00"},
+		{HelperStatus: map[string]HelperStatus{"BAD": {}}},
+	}
+	for i, bad := range badInspects {
+		if err := bad.Validate(); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("badInspects[%d]: expected ErrProtocol, got %v", i, err)
+		}
+	}
+
+	// RunResult: non-absolute or unclean output paths rejected
+	for _, out := range []string{"relative/out.txt", "/tmp/../etc/passwd"} {
+		r := RunResult{JobID: "job-1", Outputs: []string{out}, Summary: "done"}
+		if err := r.Validate("job-1"); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("expected ErrProtocol for output %q, got %v", out, err)
+		}
+	}
+}

@@ -28,7 +28,11 @@ const (
 	MaxLogAttrs       = 32
 	MaxLogAttrKey     = 64
 	MaxLogAttrValue   = 512
+
+	maxLogGroupDepth = 16
 )
+
+var sharedStderrMu sync.Mutex
 
 // LogLevel is the canonical wire log severity.
 type LogLevel string
@@ -113,6 +117,11 @@ func EffectiveLogLevel() slog.Level {
 	return ParseLogLevel(os.Getenv(EnvLogLevel))
 }
 
+type groupedAttr struct {
+	prefix string
+	attr   slog.Attr
+}
+
 type logHandler struct {
 	mu           *sync.Mutex
 	w            io.Writer
@@ -122,7 +131,7 @@ type logHandler struct {
 	jobID        string
 	maxLineBytes int
 	groups       []string
-	attrs        []slog.Attr
+	attrs        []groupedAttr
 }
 
 // NewLogHandler returns an slog.Handler that writes redacted, bounded NDJSON
@@ -141,12 +150,16 @@ func NewLogHandler(w io.Writer, opts *LogHandlerOptions) slog.Handler {
 	if cfg.MaxLineBytes <= 0 {
 		cfg.MaxLineBytes = MaxLogLineBytes
 	}
+	mu := &sync.Mutex{}
+	if w == os.Stderr {
+		mu = &sharedStderrMu
+	}
 	return &logHandler{
-		mu:           &sync.Mutex{},
+		mu:           mu,
 		w:            w,
 		level:        cfg.Level,
 		component:    TruncateUTF8(RedactString(cfg.Component), MaxLogAttrKey),
-		tool:         cfg.Tool,
+		tool:         ToolID(TruncateUTF8(RedactString(string(cfg.Tool)), MaxLogAttrKey)),
 		jobID:        TruncateUTF8(RedactString(cfg.JobID), MaxLogAttrKey),
 		maxLineBytes: cfg.MaxLineBytes,
 	}
@@ -201,10 +214,11 @@ func (h *logHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		return h
 	}
 	cloned := *h
-	combined := make([]slog.Attr, 0, len(h.attrs)+len(attrs))
+	combined := make([]groupedAttr, 0, len(h.attrs)+len(attrs))
 	combined = append(combined, h.attrs...)
+	prefix := strings.Join(h.groups, ".")
 	for _, a := range attrs {
-		combined = append(combined, prefixGroupAttr(h.groups, a))
+		combined = append(combined, groupedAttr{prefix: prefix, attr: a})
 	}
 	cloned.attrs = combined
 	return &cloned
@@ -221,14 +235,6 @@ func (h *logHandler) WithGroup(name string) slog.Handler {
 	groups[len(h.groups)] = name
 	cloned.groups = groups
 	return &cloned
-}
-
-func prefixGroupAttr(groups []string, a slog.Attr) slog.Attr {
-	if len(groups) == 0 || a.Key == "" {
-		return a
-	}
-	a.Key = strings.Join(groups, ".") + "." + a.Key
-	return a
 }
 
 func (h *logHandler) Handle(_ context.Context, rec slog.Record) error {
@@ -249,6 +255,7 @@ func (h *logHandler) Handle(_ context.Context, rec slog.Record) error {
 
 	attrs := make(map[string]string)
 	applyAttr := func(k string, v slog.Value) {
+		rawKey := k
 		k = TruncateUTF8(RedactString(k), MaxLogAttrKey)
 		if k == "" {
 			return
@@ -272,15 +279,18 @@ func (h *logHandler) Handle(_ context.Context, rec slog.Record) error {
 				return
 			}
 		}
-		if IsSensitiveKey(k) {
+		if IsSensitiveKey(rawKey) || IsSensitiveKey(k) {
 			attrs[k] = "[REDACTED]"
 			return
 		}
 		attrs[k] = TruncateUTF8(RedactString(v.String()), MaxLogAttrValue)
 	}
 
-	var walkAttr func(prefix string, a slog.Attr)
-	walkAttr = func(prefix string, a slog.Attr) {
+	var walkAttr func(prefix string, a slog.Attr, depth int)
+	walkAttr = func(prefix string, a slog.Attr, depth int) {
+		if depth > maxLogGroupDepth {
+			return
+		}
 		a.Value = a.Value.Resolve()
 		if a.Equal(slog.Attr{}) {
 			return
@@ -294,8 +304,11 @@ func (h *logHandler) Handle(_ context.Context, rec slog.Record) error {
 			}
 		}
 		if a.Value.Kind() == slog.KindGroup {
+			if depth >= maxLogGroupDepth {
+				return
+			}
 			for _, sub := range a.Value.Group() {
-				walkAttr(key, sub)
+				walkAttr(key, sub, depth+1)
 			}
 			return
 		}
@@ -304,12 +317,12 @@ func (h *logHandler) Handle(_ context.Context, rec slog.Record) error {
 		}
 	}
 
-	for _, a := range h.attrs {
-		walkAttr("", a)
+	for _, ga := range h.attrs {
+		walkAttr(ga.prefix, ga.attr, 0)
 	}
 	recPrefix := strings.Join(h.groups, ".")
 	rec.Attrs(func(a slog.Attr) bool {
-		walkAttr(recPrefix, a)
+		walkAttr(recPrefix, a, 0)
 		return true
 	})
 	if len(attrs) > 0 {
@@ -348,6 +361,9 @@ func encodeBoundedLogEntry(entry LogEntry, maxLineBytes int) ([]byte, error) {
 	// Progressively drop attributes, then shrink message so the frame fits maxLineBytes.
 	if len(entry.Attrs) > 0 {
 		entry.Attrs = nil
+		if entry.Message == "" {
+			entry.Message = "[truncated]"
+		}
 		line, err = marshalLine(entry)
 		if err != nil || len(line) <= maxLineBytes {
 			return line, err
@@ -360,9 +376,15 @@ func encodeBoundedLogEntry(entry LogEntry, maxLineBytes int) ([]byte, error) {
 			return line, err
 		}
 	}
-	entry.Message = ""
+	entry.Message = "[truncated]"
 	entry.Component = ""
+	entry.Tool = ""
 	entry.JobID = ""
+	line, err = marshalLine(entry)
+	if err != nil || len(line) <= maxLineBytes {
+		return line, err
+	}
+	entry.Message = "…"
 	return marshalLine(entry)
 }
 
@@ -385,11 +407,9 @@ func DecodeLogEntry(line []byte) (LogEntry, bool) {
 	default:
 		return LogEntry{}, false
 	}
-	if entry.Message == "" && len(entry.Attrs) == 0 {
-		return LogEntry{}, false
-	}
 	entry.Message = TruncateUTF8(RedactString(entry.Message), MaxLogMessageSize)
 	entry.Component = TruncateUTF8(RedactString(entry.Component), MaxLogAttrKey)
+	entry.Tool = ToolID(TruncateUTF8(RedactString(string(entry.Tool)), MaxLogAttrKey))
 	entry.JobID = TruncateUTF8(RedactString(entry.JobID), MaxLogAttrKey)
 	if len(entry.Attrs) > 0 {
 		cleanAttrs := make(map[string]string, min(len(entry.Attrs), MaxLogAttrs))
@@ -401,7 +421,7 @@ func DecodeLogEntry(line []byte) (LogEntry, bool) {
 			if ck == "" {
 				continue
 			}
-			if IsSensitiveKey(ck) {
+			if IsSensitiveKey(k) || IsSensitiveKey(ck) {
 				cleanAttrs[ck] = "[REDACTED]"
 			} else {
 				cleanAttrs[ck] = TruncateUTF8(RedactString(v), MaxLogAttrValue)
@@ -412,6 +432,9 @@ func DecodeLogEntry(line []byte) (LogEntry, bool) {
 		} else {
 			entry.Attrs = nil
 		}
+	}
+	if entry.Message == "" && len(entry.Attrs) == 0 {
+		return LogEntry{}, false
 	}
 	return entry, true
 }

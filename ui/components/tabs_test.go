@@ -33,3 +33,7 @@ func TestTabsWithChangeCommitsOnClickAndKeys(t *testing.T) {
 		t.Fatalf("expected tab 2 committed after arrow right, got selected=%d committed=%d changes=%d", selected, committed, changes)
 	}
 }
+
+func TestTabsWithChangeNilContext(t *testing.T) {
+	TabsWithChange(nil, "k", nil, nil, "A", "B")
+}

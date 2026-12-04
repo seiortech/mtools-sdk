@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -199,7 +202,8 @@ func (d SurfaceDocument) Validate(m Manifest) error {
 			if f.Kind != "text" && f.Kind != "choice" && f.Kind != "select" && f.Kind != "checklist" && f.Kind != "chips" && len(f.Options) != 0 {
 				return ErrSurface
 			}
-			if !textOK(f.Placeholder, 256, false) || !textOK(f.Hint, 120, false) || f.Flex < 0 || f.Flex > 12 || (f.Style != "" && f.Style != "chip") {
+			if !textOK(f.Placeholder, 256, false) || !textOK(f.Hint, 120, false) || !textOK(f.Description, 512, false) ||
+				f.Flex < 0 || f.Flex > 12 || (f.Style != "" && f.Style != "chip") {
 				return ErrSurface
 			}
 			switch f.Kind {
@@ -217,6 +221,9 @@ func (d SurfaceDocument) Validate(m Manifest) error {
 					return ErrSurface
 				}
 			case "choice", "select":
+				if !textOK(f.Default, 128, false) {
+					return ErrSurface
+				}
 				if !f.Dynamic && len(f.Options) == 0 {
 					return ErrSurface
 				}
@@ -224,14 +231,29 @@ func (d SurfaceDocument) Validate(m Manifest) error {
 					return err
 				}
 			case "checklist", "chips":
+				if !textOK(f.Default, 1024, false) {
+					return ErrSurface
+				}
 				if !f.Dynamic && len(f.Options) == 0 {
 					return ErrSurface
 				}
 				if err := validateFieldOptions(f.Options, "", false); err != nil {
 					return err
 				}
+				if !f.Dynamic && f.Default != "" {
+					optSet := make(map[string]bool, len(f.Options))
+					for _, o := range f.Options {
+						optSet[o.Value] = true
+					}
+					for _, tok := range strings.Split(f.Default, ",") {
+						if !optSet[tok] {
+							return ErrSurface
+						}
+					}
+				}
 			case "file":
-				if !caps(FilesRead) || !textOK(f.Default, 1024, false) {
+				if !caps(FilesRead) || !textOK(f.Default, 1024, false) ||
+					(f.Default != "" && (!filepath.IsAbs(f.Default) || filepath.Clean(f.Default) != f.Default)) {
 					return ErrSurface
 				}
 			case "files":
@@ -239,19 +261,43 @@ func (d SurfaceDocument) Validate(m Manifest) error {
 					return ErrSurface
 				}
 			case "directory":
-				if !caps(FilesWrite) || !textOK(f.Default, 1024, false) {
+				if !caps(FilesWrite) || !textOK(f.Default, 1024, false) ||
+					(f.Default != "" && !isHomeRel(f.Default) && (!filepath.IsAbs(f.Default) || filepath.Clean(f.Default) != f.Default)) {
 					return ErrSurface
 				}
 			default:
 				return ErrSurface
 			}
 		}
+		deps := make(map[string]string)
 		for _, f := range t.Fields {
 			if f.VisibleWhen != nil {
 				if !fields[f.VisibleWhen.Field] || f.VisibleWhen.Field == f.ID ||
-					(f.VisibleWhen.Equals == "" && f.VisibleWhen.NotEquals == "") ||
+					(f.VisibleWhen.Equals == "") == (f.VisibleWhen.NotEquals == "") ||
 					!textOK(f.VisibleWhen.Equals, 128, false) || !textOK(f.VisibleWhen.NotEquals, 128, false) {
 					return ErrSurface
+				}
+				deps[f.ID] = f.VisibleWhen.Field
+			}
+		}
+		if len(deps) > 0 {
+			state := make(map[string]int, len(deps))
+			for id := range deps {
+				cur := id
+				var chain []string
+				for cur != "" {
+					if state[cur] == 2 {
+						break
+					}
+					if state[cur] == 1 {
+						return ErrSurface
+					}
+					state[cur] = 1
+					chain = append(chain, cur)
+					cur = deps[cur]
+				}
+				for _, p := range chain {
+					state[p] = 2
 				}
 			}
 		}
@@ -272,7 +318,9 @@ func (d SurfaceDocument) Validate(m Manifest) error {
 				seen[id] = true
 			}
 		}
-		if err := validateSections(t.Sections, fields, actions, 0); err != nil {
+		secSeen := make(map[string]bool)
+		secTotal := 0
+		if err := validateSections(t.Sections, fields, actions, secSeen, &secTotal, 0); err != nil {
 			return err
 		}
 		if len(t.Modes) > 16 {
@@ -280,14 +328,16 @@ func (d SurfaceDocument) Validate(m Manifest) error {
 		}
 		modes := make(map[string]bool)
 		for _, m := range t.Modes {
-			if !localIDPattern.MatchString(m.ID) || modes[m.ID] || !textOK(m.Label, 120, true) {
+			if !localIDPattern.MatchString(m.ID) || modes[m.ID] || !textOK(m.Label, 120, true) || len(m.Fields) > 64 {
 				return ErrSurface
 			}
 			modes[m.ID] = true
+			modeFields := make(map[string]bool, len(m.Fields))
 			for _, fID := range m.Fields {
-				if !fields[fID] {
+				if !fields[fID] || modeFields[fID] {
 					return ErrSurface
 				}
+				modeFields[fID] = true
 			}
 			if m.Action != "" && !actions[m.Action] {
 				return ErrSurface
@@ -299,12 +349,12 @@ func (d SurfaceDocument) Validate(m Manifest) error {
 		helpers := make(map[string]bool)
 		for _, h := range t.Helpers {
 			if !localIDPattern.MatchString(h.ID) || helpers[h.ID] || !textOK(h.Name, 120, true) ||
-				!textOK(h.Description, 512, false) || !textOK(h.InstallURL, 1024, false) {
+				!textOK(h.Description, 512, false) || (h.InstallURL != "" && !validHTTPSURL(h.InstallURL, 1024)) {
 				return ErrSurface
 			}
 			helpers[h.ID] = true
 		}
-		if err := validateSettings(t, actions); err != nil {
+		if err := validateSettings(t, actions, caps); err != nil {
 			return err
 		}
 		if err := validateHistory(t, actions); err != nil {
@@ -331,11 +381,14 @@ func validateFieldOptions(options []SurfaceOption, defaultVal string, uniqueLabe
 	return nil
 }
 
-func validateSections(sections []SurfaceSection, fields, actions map[string]bool, depth int) error {
+func validateSections(sections []SurfaceSection, fields, actions, seen map[string]bool, total *int, depth int) error {
 	if depth > 5 || len(sections) > 32 {
 		return ErrSurface
 	}
-	seen := make(map[string]bool)
+	*total += len(sections)
+	if *total > 64 {
+		return ErrSurface
+	}
 	for _, s := range sections {
 		if !localIDPattern.MatchString(s.ID) || seen[s.ID] || !textOK(s.Label, 120, false) {
 			return ErrSurface
@@ -352,18 +405,22 @@ func validateSections(sections []SurfaceSection, fields, actions map[string]bool
 		if len(s.Fields) > 64 || len(s.Actions) > 16 {
 			return ErrSurface
 		}
+		fSeen := make(map[string]bool, len(s.Fields))
 		for _, fID := range s.Fields {
-			if !fields[fID] {
+			if !fields[fID] || fSeen[fID] {
 				return ErrSurface
 			}
+			fSeen[fID] = true
 		}
+		aSeen := make(map[string]bool, len(s.Actions))
 		for _, aID := range s.Actions {
-			if !actions[aID] {
+			if !actions[aID] || aSeen[aID] {
 				return ErrSurface
 			}
+			aSeen[aID] = true
 		}
 		if len(s.Groups) > 0 {
-			if err := validateSections(s.Groups, fields, actions, depth+1); err != nil {
+			if err := validateSections(s.Groups, fields, actions, seen, total, depth+1); err != nil {
 				return err
 			}
 		}
@@ -371,18 +428,28 @@ func validateSections(sections []SurfaceSection, fields, actions map[string]bool
 	return nil
 }
 
+func isReservedHostSettingKey(id string) bool {
+	switch id {
+	case "shared_tools_dir", "plugins_data_root", "plugin_data_dir", "app_settings_file", SettingLogLevel:
+		return true
+	}
+	return strings.HasPrefix(id, "helper_")
+}
+
 // validateSettings checks persisted per-plugin preferences. Unlike form
 // fields, path settings may default to a home-relative path such as
 // "~/Downloads"; the host expands it and the plugin still validates use.
-func validateSettings(t ToolSurface, actions map[string]bool) error {
+func validateSettings(t ToolSurface, actions map[string]bool, caps func(Capability) bool) error {
 	if len(t.Settings) > 32 {
 		return ErrSurface
 	}
 	seen := make(map[string]bool)
 	for _, f := range t.Settings {
-		if !localIDPattern.MatchString(f.ID) || seen[f.ID] || !textOK(f.Label, 120, true) ||
-			!textOK(f.Description, 512, false) || !textOK(f.Placeholder, 256, false) ||
-			!textOK(f.Default, 1024, false) || f.Dynamic {
+		if !localIDPattern.MatchString(f.ID) || seen[f.ID] || isReservedHostSettingKey(f.ID) ||
+			!textOK(f.Label, 120, true) || !textOK(f.Description, 512, false) ||
+			!textOK(f.Placeholder, 256, false) || !textOK(f.Hint, 120, false) ||
+			!textOK(f.Default, 1024, false) || f.Dynamic ||
+			f.VisibleWhen != nil || f.Flex != 0 || f.Style != "" {
 			return ErrSurface
 		}
 		seen[f.ID] = true
@@ -390,24 +457,25 @@ func validateSettings(t ToolSurface, actions map[string]bool) error {
 			return ErrSurface
 		}
 		switch f.Kind {
-		case "text", "file", "directory":
+		case "text":
+		case "file":
+			if !caps(FilesRead) {
+				return ErrSurface
+			}
+		case "directory":
+			if !caps(FilesWrite) {
+				return ErrSurface
+			}
 		case "toggle":
 			if f.Default != "" && f.Default != "true" && f.Default != "false" {
 				return ErrSurface
 			}
 		case "choice", "select":
-			if len(f.Options) == 0 || len(f.Options) > 128 {
+			if len(f.Options) == 0 {
 				return ErrSurface
 			}
-			values := make(map[string]bool)
-			for _, o := range f.Options {
-				if !textOK(o.Label, 120, true) || !textOK(o.Value, 128, true) || values[o.Value] {
-					return ErrSurface
-				}
-				values[o.Value] = true
-			}
-			if f.Default != "" && !values[f.Default] {
-				return ErrSurface
+			if err := validateFieldOptions(f.Options, f.Default, true); err != nil {
+				return err
 			}
 		default:
 			return ErrSurface
@@ -418,7 +486,7 @@ func validateSettings(t ToolSurface, actions map[string]bool) error {
 			}
 			switch {
 			case a.URL != "":
-				if !textOK(a.URL, 1024, true) || !strings.HasPrefix(a.URL, "https://") {
+				if !validHTTPSURL(a.URL, 1024) {
 					return ErrSurface
 				}
 			case !actions[a.ID] || (f.Kind != "file" && f.Kind != "directory"):
@@ -458,11 +526,48 @@ func validateHistory(t ToolSurface, actions map[string]bool) error {
 		if hasAction && b.Action != "open_output_dir" && !actions[b.Action] {
 			return ErrSurface
 		}
-		if hasURL && (!textOK(b.URL, 1024, true) || !strings.HasPrefix(b.URL, "https://")) {
+		if hasURL && !validHTTPSURL(b.URL, 1024) {
 			return ErrSurface
 		}
 	}
 	return nil
+}
+
+func validHTTPSURL(raw string, maxLen int) bool {
+	if !textOK(raw, maxLen, true) || strings.ContainsFunc(raw, unicode.IsSpace) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil && addr.Unmap().IsLoopback() {
+		return false
+	}
+	return true
+}
+
+func isHomeRel(s string) bool {
+	if s == "~" {
+		return true
+	}
+	if !strings.HasPrefix(s, "~/") {
+		return false
+	}
+	rest := s[2:]
+	if rest == "" || strings.HasSuffix(rest, "/") || strings.Contains(rest, "\\") || strings.Contains(rest, "//") {
+		return false
+	}
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // Inputs validates only the selected action's fields and copies their values.
@@ -480,9 +585,20 @@ func (t ToolSurface) Inputs(action string, values map[string][]string) (map[stri
 		}
 		f, v := t.Fields[i], values[id]
 		multi := f.Kind == "files" || f.Kind == "checklist" || f.Kind == "chips"
-		if len(v) > 256 || (!multi && len(v) > 1) ||
-			(f.Required && (len(v) == 0 || (len(v) == 1 && strings.TrimSpace(v[0]) == ""))) {
+		if len(v) > 256 || (!multi && len(v) > 1) {
 			return nil, &InputError{Field: id}
+		}
+		if f.Required {
+			hasNonBlank := false
+			for _, s := range v {
+				if strings.TrimSpace(s) == "" {
+					return nil, &InputError{Field: id}
+				}
+				hasNonBlank = true
+			}
+			if !hasNonBlank {
+				return nil, &InputError{Field: id}
+			}
 		}
 		for _, s := range v {
 			if !textOK(s, 8192, false) {
@@ -490,15 +606,15 @@ func (t ToolSurface) Inputs(action string, values map[string][]string) (map[stri
 			}
 			switch f.Kind {
 			case "choice", "select":
-				if s != "" && len(f.Options) > 0 && !slices.ContainsFunc(f.Options, func(o SurfaceOption) bool { return o.Value == s }) {
+				if !f.Dynamic && s != "" && len(f.Options) > 0 && !slices.ContainsFunc(f.Options, func(o SurfaceOption) bool { return o.Value == s }) {
 					return nil, &InputError{Field: id}
 				}
 			case "checklist", "chips":
-				if s != "" && len(f.Options) > 0 && !slices.ContainsFunc(f.Options, func(o SurfaceOption) bool { return o.Value == s }) {
+				if !f.Dynamic && s != "" && len(f.Options) > 0 && !slices.ContainsFunc(f.Options, func(o SurfaceOption) bool { return o.Value == s }) {
 					return nil, &InputError{Field: id}
 				}
 			case "toggle":
-				if s != "true" && s != "false" {
+				if s != "" && s != "true" && s != "false" {
 					return nil, &InputError{Field: id}
 				}
 			case "file":
@@ -511,8 +627,7 @@ func (t ToolSurface) Inputs(action string, values map[string][]string) (map[stri
 				}
 			case "directory":
 				if s != "" {
-					isHomeRel := s == "~" || (strings.HasPrefix(s, "~/") && !strings.Contains(s, ".."))
-					if !isHomeRel && (!filepath.IsAbs(s) || filepath.Clean(s) != s) {
+					if !isHomeRel(s) && (!filepath.IsAbs(s) || filepath.Clean(s) != s) {
 						return nil, &InputError{Field: id}
 					}
 				}

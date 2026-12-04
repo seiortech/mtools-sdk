@@ -96,3 +96,18 @@ func TestAsciiLogoOffsetContainer(t *testing.T) {
 		t.Fatalf("expected particles to be initialized in offset container")
 	}
 }
+
+func TestAsciiLogoNilGuards(t *testing.T) {
+	var nilParticle *AsciiParticle
+	if !nilParticle.Update(0, 0, true, 50, 10) {
+		t.Fatal("expected nil AsciiParticle.Update to return true")
+	}
+	var nilState *AsciiLogoState
+	nilState.init(100, 100)
+	_ = AsciiLogo(nil, nil)
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		AsciiLogo(c, nil)
+	}, 400, 200)
+	tt.Frame()
+}

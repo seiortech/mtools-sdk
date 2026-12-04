@@ -99,7 +99,21 @@ var (
 )
 
 func ValidPluginID(id PluginID) bool {
-	return len(id) <= 128 && pluginIDPattern.MatchString(string(id)) && ValidBundlePath(string(id))
+	s := string(id)
+	return len(s) > 0 && len(s) <= 128 && pluginIDPattern.MatchString(s) && !isWindowsReservedName(s)
+}
+
+func isWindowsReservedName(name string) bool {
+	base := strings.ToLower(strings.SplitN(strings.TrimSpace(name), ".", 2)[0])
+	switch base {
+	case "con", "prn", "aux", "nul", "clock$":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "com") || strings.HasPrefix(base, "lpt")) &&
+		base[3] >= '0' && base[3] <= '9' {
+		return true
+	}
+	return false
 }
 
 // CompareVersions compares release versions. Prerelease/build suffixes are not
@@ -148,13 +162,7 @@ func ValidBundlePath(name string) bool {
 		if len(part) > 100 || !pathPartPattern.MatchString(part) || strings.HasSuffix(part, ".") {
 			return false
 		}
-		base := strings.ToLower(strings.SplitN(part, ".", 2)[0])
-		switch base {
-		case "con", "prn", "aux", "nul", "clock$":
-			return false
-		}
-		if len(base) == 4 && (strings.HasPrefix(base, "com") || strings.HasPrefix(base, "lpt")) &&
-			base[3] >= '0' && base[3] <= '9' {
+		if isWindowsReservedName(part) {
 			return false
 		}
 	}
@@ -309,9 +317,38 @@ func cachedStructJSONFields(t reflect.Type) map[string]reflect.Type {
 		return v.(map[string]reflect.Type)
 	}
 	fields := make(map[string]reflect.Type, t.NumField())
+	var embedded []reflect.Type
 	for i := 0; i < t.NumField(); i++ {
 		field := t.Field(i)
-		fields[strings.Split(field.Tag.Get("json"), ",")[0]] = field.Type
+		tag := field.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if field.Anonymous && name == "" {
+			ft := field.Type
+			for ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				embedded = append(embedded, ft)
+				continue
+			}
+		}
+		if !field.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = field.Name
+		}
+		fields[name] = field.Type
+	}
+	for _, et := range embedded {
+		for k, v := range cachedStructJSONFields(et) {
+			if _, exists := fields[k]; !exists {
+				fields[k] = v
+			}
+		}
 	}
 	actual, _ := jsonStructFieldsCache.LoadOrStore(t, fields)
 	return actual.(map[string]reflect.Type)

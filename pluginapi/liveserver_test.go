@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeLiveUI struct {
@@ -291,5 +294,79 @@ func TestServeLiveOpenRenderRaceAndPanicRecovery(t *testing.T) {
 	send(Message{JSONRPC: "2.0", Method: MethodUIEvent, Params: evParams})
 	if err := <-done; err == nil {
 		t.Fatal("expected ServeLive to exit with error on panicked Event")
+	}
+}
+
+type closerLiveFixture struct {
+	closeCalls int
+}
+
+func (c *closerLiveFixture) Open(_ context.Context, _ UIOpenParams, _ *UISession) (UITree, error) {
+	return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
+}
+
+func (c *closerLiveFixture) Event(_ context.Context, ev UIEvent, _ *UISession) error {
+	if ev.Kind == UIEventClick {
+		return errors.New("non-fatal ordinary event error")
+	}
+	return nil
+}
+
+func (c *closerLiveFixture) Close(_ context.Context) error {
+	c.closeCalls++
+	return nil
+}
+
+func TestServeLiveCloserAndNonFatalEvent(t *testing.T) {
+	host, child := net.Pipe()
+	defer host.Close()
+	host.SetDeadline(time.Now().Add(5 * time.Second))
+
+	id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
+	live := &closerLiveFixture{}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeLive(t.Context(), child, child, id, nil, live)
+	}()
+
+	send := func(m Message) {
+		t.Helper()
+		if err := WriteMessage(host, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader := bufio.NewReader(host)
+
+	initRaw, _ := json.Marshal(id)
+	send(Message{JSONRPC: "2.0", ID: 1, Method: MethodInitialize, Params: initRaw})
+	if _, err := ReadMessage(reader); err != nil {
+		t.Fatal(err)
+	}
+
+	// MethodRun with nil runner returns -32601
+	runRaw, _ := json.Marshal(RunParams{JobID: "j1", Tool: "live", Action: "a", Inputs: map[string][]string{}, Settings: map[string]string{}})
+	send(Message{JSONRPC: "2.0", ID: 2, Method: MethodRun, Params: runRaw})
+	if r, err := ReadMessage(reader); err != nil || r.Error == nil || r.Error.Code != -32601 {
+		t.Fatalf("expected -32601 for MethodRun with nil runner, got %+v err=%v", r, err)
+	}
+
+	openRaw, _ := json.Marshal(UIOpenParams{Tool: "live", Viewport: UIViewport{Width: 800, Height: 600}})
+	send(Message{JSONRPC: "2.0", ID: 3, Method: MethodUIOpen, Params: openRaw})
+	if r, err := ReadMessage(reader); err != nil || r.Error != nil {
+		t.Fatalf("ui.open failed: %+v err=%v", r, err)
+	}
+
+	// Ordinary Event error is non-fatal
+	evRaw, _ := json.Marshal(UIEvent{Rev: 1, Node: "btn", Kind: UIEventClick})
+	send(Message{JSONRPC: "2.0", Method: MethodUIEvent, Params: evRaw})
+
+	// Clean ui.close invokes LiveUICloser.Close once
+	closeRaw, _ := json.Marshal(UICloseParams{Tool: "live"})
+	send(Message{JSONRPC: "2.0", Method: MethodUIClose, Params: closeRaw})
+	if err := <-done; err != nil {
+		t.Fatalf("expected clean exit on ui.close, got %v", err)
+	}
+	if live.closeCalls != 1 {
+		t.Fatalf("expected Close() called once, got %d", live.closeCalls)
 	}
 }

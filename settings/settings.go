@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sync"
@@ -71,8 +72,11 @@ type SettingsStore interface {
 	GetDefaultPath() string
 }
 
+const maxSettingsFileBytes = 4 << 20 // 4 MiB
+
 // JSONSettingsStore manages reading and atomic writing of settings to a JSON file.
 type JSONSettingsStore struct {
+	writeMu  sync.Mutex
 	mu       sync.RWMutex
 	filePath string
 	values   map[string]any
@@ -102,14 +106,32 @@ func NewJSONSettingsStore(filePath string, fields []SettingField) (*JSONSettings
 }
 
 func (s *JSONSettingsStore) load() error {
-	data, err := os.ReadFile(s.filePath)
+	f, err := os.Open(s.filePath)
 	if err != nil {
 		return err
 	}
+	defer f.Close()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxSettingsFileBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maxSettingsFileBytes {
+		return fmt.Errorf("settings file exceeds %d bytes", maxSettingsFileBytes)
+	}
+
+	var loaded map[string]any
+	if err := json.Unmarshal(data, &loaded); err != nil {
+		return fmt.Errorf("decode settings: %w", err)
+	}
+	if loaded == nil {
+		loaded = make(map[string]any)
+	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	return json.Unmarshal(data, &s.values)
+	s.values = loaded
+	s.mu.Unlock()
+	return nil
 }
 
 // Get returns the configured value or default.
@@ -147,8 +169,20 @@ func (s *JSONSettingsStore) GetInt(key string) int {
 	switch v := val.(type) {
 	case int:
 		return v
+	case int64:
+		return int(v)
+	case int32:
+		return int(v)
 	case float64:
 		return int(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return int(n)
+		}
+		if f, err := v.Float64(); err == nil {
+			return int(f)
+		}
+		return 0
 	default:
 		return 0
 	}
@@ -158,50 +192,63 @@ func (s *JSONSettingsStore) GetInt(key string) int {
 func (s *JSONSettingsStore) Set(key string, val any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.values == nil {
+		s.values = make(map[string]any)
+	}
 	s.values[key] = val
 }
 
 // Save writes settings atomically to disk.
 func (s *JSONSettingsStore) Save() error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
 	s.mu.RLock()
-	data, err := json.MarshalIndent(s.values, "", "  ")
+	values := s.values
+	if values == nil {
+		values = map[string]any{}
+	}
+	data, err := json.MarshalIndent(values, "", "  ")
 	s.mu.RUnlock()
 	if err != nil {
 		return fmt.Errorf("failed to encode settings: %w", err)
 	}
 
 	dir := filepath.Dir(s.filePath)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("failed to create settings dir: %w", err)
 	}
 
-	tmpFile := s.filePath + ".tmp"
-	f, err := os.OpenFile(tmpFile, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	f, err := os.CreateTemp(dir, ".settings-*.tmp")
 	if err != nil {
-		return fmt.Errorf("failed to open temp settings file: %w", err)
+		return fmt.Errorf("failed to create temp settings file: %w", err)
 	}
+	tmpFile := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpFile)
+		}
+	}()
 
 	if _, err := f.Write(data); err != nil {
-		f.Close()
-		_ = os.Remove(tmpFile)
+		_ = f.Close()
 		return fmt.Errorf("failed to write settings: %w", err)
 	}
 
 	if err := f.Sync(); err != nil {
-		f.Close()
-		_ = os.Remove(tmpFile)
+		_ = f.Close()
 		return fmt.Errorf("failed to sync settings: %w", err)
 	}
 
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpFile)
 		return fmt.Errorf("failed to close temp settings file: %w", err)
 	}
 
 	if err := os.Rename(tmpFile, s.filePath); err != nil {
-		_ = os.Remove(tmpFile)
 		return fmt.Errorf("failed to atomically rename settings file: %w", err)
 	}
+	cleanup = false
 
 	return nil
 }

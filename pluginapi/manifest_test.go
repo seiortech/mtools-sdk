@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -164,4 +165,57 @@ func FuzzDecodeManifest(f *testing.F) {
 			t.Fatalf("accepted manifest cannot round trip: %v", err)
 		}
 	})
+}
+
+func TestManifestIDAndCachedStructJSONFieldsRegressions(t *testing.T) {
+	// 128-byte plugin ID must be accepted; Windows reserved names rejected.
+	longID := PluginID("org.example." + strings.Repeat("a", 128-len("org.example.")))
+	if len(longID) != 128 || !ValidPluginID(longID) {
+		t.Fatalf("expected 128-byte plugin ID to be valid, len=%d", len(longID))
+	}
+	if ValidPluginID(PluginID(string(longID) + "b")) {
+		t.Fatal("expected 129-byte plugin ID to be rejected")
+	}
+	if ValidPluginID("con.example.app") || ValidPluginID("nul.example") {
+		t.Fatal("expected Windows reserved prefix in plugin ID to be rejected")
+	}
+
+	type inner struct {
+		Promoted string `json:"promoted"`
+		Shadowed int    `json:"shadowed"`
+	}
+	type ptrInner struct {
+		PtrField bool `json:"ptr_field"`
+	}
+	type outer struct {
+		inner
+		*ptrInner
+		Shadowed   string `json:"shadowed"`
+		Untagged   int
+		Ignored    string `json:"-"`
+		Literal    string `json:"-,"`
+		unexported string
+	}
+	fields := cachedStructJSONFields(reflect.TypeFor[outer]())
+	if fields["promoted"] != reflect.TypeFor[string]() {
+		t.Fatalf("expected promoted embedded field, got %+v", fields)
+	}
+	if fields["ptr_field"] != reflect.TypeFor[bool]() {
+		t.Fatalf("expected pointer-embedded field, got %+v", fields)
+	}
+	if fields["shadowed"] != reflect.TypeFor[string]() {
+		t.Fatalf("expected outer shadowed field to win, got %v", fields["shadowed"])
+	}
+	if _, ok := fields["Untagged"]; !ok {
+		t.Fatalf("expected untagged exported field to use Field.Name, got %+v", fields)
+	}
+	if _, ok := fields[""]; ok {
+		t.Fatalf("did not expect empty json key, got %+v", fields)
+	}
+	if _, ok := fields["-"]; !ok {
+		t.Fatalf("expected json:\"-,\") to keep literal \"-\", got %+v", fields)
+	}
+	if _, ok := fields["unexported"]; ok {
+		t.Fatalf("did not expect unexported field, got %+v", fields)
+	}
 }

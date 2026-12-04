@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"strings"
@@ -116,6 +117,10 @@ func (p UIOpenParams) Validate() error {
 			bytes.IndexByte([]byte(v), 0) >= 0 {
 			return ErrProtocol
 		}
+	}
+	raw, err := json.Marshal(p)
+	if err != nil || len(raw)+128 > MaxMessageBytes {
+		return ErrProtocol
 	}
 	return nil
 }
@@ -506,17 +511,34 @@ func DecodeProps[T any](n UINode) (T, error) {
 	return out, nil
 }
 
+type uiBindRef struct {
+	source string
+	target string
+}
+
 func (t UITree) Validate() error {
 	if t.Rev == 0 {
 		return ErrUITree
 	}
-	seen := make(map[string]bool)
+	nodeKinds := make(map[string]string)
+	var bindRefs []uiBindRef
 	count := 0
 	canvasOps := 0
-	return validateUINode(t.Root, 1, &count, &canvasOps, seen)
+	if err := validateUINode(t.Root, 1, &count, &canvasOps, nodeKinds, &bindRefs); err != nil {
+		return err
+	}
+	for _, ref := range bindRefs {
+		if ref.target == ref.source {
+			return ErrUITree
+		}
+		if kind, mounted := nodeKinds[ref.target]; mounted && kind != UINodeVideo {
+			return ErrUITree
+		}
+	}
+	return nil
 }
 
-func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[string]bool) error {
+func validateUINode(n UINode, depth int, count *int, canvasOps *int, nodeKinds map[string]string, bindRefs *[]uiBindRef) error {
 	if depth > MaxUIDepth {
 		return ErrUITree
 	}
@@ -524,10 +546,13 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 	if *count > MaxUINodes {
 		return ErrUITree
 	}
-	if !uiNodeIDPattern.MatchString(n.ID) || seen[n.ID] {
+	if !uiNodeIDPattern.MatchString(n.ID) {
 		return ErrUITree
 	}
-	seen[n.ID] = true
+	if _, exists := nodeKinds[n.ID]; exists {
+		return ErrUITree
+	}
+	nodeKinds[n.ID] = n.Kind
 
 	switch n.Kind {
 	case UINodeColumn, UINodeRow, UINodeScroll, UINodeStack:
@@ -548,6 +573,9 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 			(p.BindVideoTime != "" && !uiNodeIDPattern.MatchString(p.BindVideoTime)) ||
 			!finite64(p.BindDuration) || p.BindDuration < 0 || p.BindDuration > 86400*7 {
 			return ErrUITree
+		}
+		if p.BindVideoTime != "" {
+			*bindRefs = append(*bindRefs, uiBindRef{source: n.ID, target: p.BindVideoTime})
 		}
 		switch p.Variant {
 		case "", "title", "heading", "body", "muted", "accent", "danger", "success", "on_field":
@@ -604,6 +632,7 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 			!finite64(p.SeekSec) || p.SeekSec < 0 || p.SeekSec > 86400*7 ||
 			!finite64(p.LoopStart) || p.LoopStart < 0 || p.LoopStart > 86400*7 ||
 			!finite64(p.LoopEnd) || p.LoopEnd < 0 || p.LoopEnd > 86400*7 ||
+			(p.LoopEnd > 0 && p.LoopEnd < p.LoopStart) ||
 			!finite64(p.ClampStart) || p.ClampStart < 0 || p.ClampStart > 86400*7 ||
 			!finite64(p.ClampEnd) || p.ClampEnd < 0 || p.ClampEnd > 86400*7 ||
 			(p.ClampEnd > 0 && p.ClampEnd < p.ClampStart) ||
@@ -637,7 +666,9 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 			return ErrUITree
 		}
 		if !finiteNonNeg32(p.Size) || !finiteNonNeg32(p.Min) || !finiteNonNeg32(p.Max) || !finiteNonNeg32(p.DefaultSize) ||
-			p.Size > 8192 || p.Min > 8192 || p.Max > 8192 || p.DefaultSize > 8192 || (p.Max > 0 && p.Min > p.Max) {
+			p.Size > 8192 || p.Min > 8192 || p.Max > 8192 || p.DefaultSize > 8192 || (p.Max > 0 && p.Min > p.Max) ||
+			(p.DefaultSize > 0 && ((p.Min > 0 && p.DefaultSize < p.Min) || (p.Max > 0 && p.DefaultSize > p.Max))) ||
+			(!p.Collapsed && p.Size > 0 && ((p.Min > 0 && p.Size < p.Min) || (p.Max > 0 && p.Size > p.Max))) {
 			return ErrUITree
 		}
 	case UINodeList:
@@ -689,10 +720,15 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 		default:
 			return ErrUITree
 		}
+		values := make(map[string]bool, len(p.Options))
+		labels := make(map[string]bool, len(p.Options))
 		for _, opt := range p.Options {
-			if !textOK(opt.Value, 128, true) || !textOK(opt.Label, 120, true) {
+			if !textOK(opt.Value, 128, true) || !textOK(opt.Label, 120, true) || !textOK(opt.Meta, 120, false) ||
+				values[opt.Value] || labels[opt.Label] {
 				return ErrUITree
 			}
+			values[opt.Value] = true
+			labels[opt.Label] = true
 		}
 	case UINodeToggle:
 		if len(n.Children) != 0 {
@@ -715,10 +751,15 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 		if err != nil || !textOK(p.Active, 128, false) || len(p.Tabs) == 0 || len(p.Tabs) > 32 {
 			return ErrUITree
 		}
+		values := make(map[string]bool, len(p.Tabs))
+		labels := make(map[string]bool, len(p.Tabs))
 		for _, tab := range p.Tabs {
-			if !textOK(tab.Value, 128, true) || !textOK(tab.Label, 120, true) {
+			if !textOK(tab.Value, 128, true) || !textOK(tab.Label, 120, true) || !textOK(tab.Meta, 120, false) ||
+				values[tab.Value] || labels[tab.Label] {
 				return ErrUITree
 			}
+			values[tab.Value] = true
+			labels[tab.Label] = true
 		}
 	case UINodeFilePicker:
 		if len(n.Children) != 0 {
@@ -757,13 +798,16 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 		if err != nil || !textOK(p.Label, 120, false) || !textOK(p.ValueSuffix, 16, false) ||
 			p.Width < 0 || p.Width > 4096 ||
 			!finite64(p.Min) || !finite64(p.Max) || !finite64(p.Step) || !finite64(p.Value) || !finite64(p.ValueScale) ||
-			p.Max <= p.Min || p.Step < 0 || p.ValueScale < 0 || p.Value < p.Min || p.Value > p.Max {
+			p.Min < -1e9 || p.Min > 1e9 || p.Max < -1e9 || p.Max > 1e9 || p.Value < -1e9 || p.Value > 1e9 ||
+			p.Max <= p.Min || p.Step < 0 || p.Step > 1e9 || p.ValueScale < 0 || p.ValueScale > 1e6 ||
+			p.Value < p.Min || p.Value > p.Max {
 			return ErrUITree
 		}
 	case UINodeDialog:
 		p, err := DecodeProps[UIDialogProps](n)
 		if err != nil || !textOK(p.Title, 120, false) || !textOK(p.Subtitle, 256, false) ||
 			p.Width < 0 || p.Width > 4096 || p.MaxWidth < 0 || p.MaxWidth > 4096 ||
+			(p.Width > 0 && p.MaxWidth > 0 && p.Width > p.MaxWidth) ||
 			p.BorderWidth < 0 || p.BorderWidth > 16 || p.Padding < 0 || p.Padding > 128 ||
 			p.Shadow[0] < 0 || p.Shadow[0] > 32 || p.Shadow[1] < 0 || p.Shadow[1] > 32 {
 			return ErrUITree
@@ -817,6 +861,9 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 		if *canvasOps > MaxUICanvasOps {
 			return ErrUITree
 		}
+		if p.BindVideo != "" {
+			*bindRefs = append(*bindRefs, uiBindRef{source: n.ID, target: p.BindVideo})
+		}
 		for _, op := range p.Ops {
 			if err := validateUICanvasOp(op); err != nil {
 				return err
@@ -827,7 +874,7 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, seen map[st
 	}
 
 	for _, child := range n.Children {
-		if err := validateUINode(child, depth+1, count, canvasOps, seen); err != nil {
+		if err := validateUINode(child, depth+1, count, canvasOps, nodeKinds, bindRefs); err != nil {
 			return err
 		}
 	}
@@ -843,28 +890,32 @@ func validateUICanvasOp(op UICanvasOp) error {
 	if !validCanvasHexColor(op.Color) {
 		return ErrUITree
 	}
-	if op.Kind == "image" && op.Color != "" {
-		return ErrUITree
-	}
 	if !finite64(op.X) || !finite64(op.Y) || !finite64(op.W) || !finite64(op.H) || !finite64(op.Width) ||
-		op.W < 0 || op.H < 0 || op.Width < 0 || op.Width > 256 {
-		return ErrUITree
-	}
-	if op.Kind != "image" && op.Fit != "" {
+		op.X < -65536 || op.X > 65536 || op.Y < -65536 || op.Y > 65536 ||
+		op.W < 0 || op.W > 65536 || op.H < 0 || op.H > 65536 || op.Width < 0 || op.Width > 256 {
 		return ErrUITree
 	}
 	switch op.Kind {
 	case "rect", "line":
+		if len(op.Points) != 0 || op.Src != "" || op.Fit != "" || op.Text != "" {
+			return ErrUITree
+		}
 	case "stroke_path":
+		if op.X != 0 || op.Y != 0 || op.W != 0 || op.H != 0 || op.Src != "" || op.Fit != "" || op.Text != "" {
+			return ErrUITree
+		}
 		if len(op.Points) < 4 || len(op.Points)%2 != 0 || len(op.Points) > 2048 {
 			return ErrUITree
 		}
 		for _, pt := range op.Points {
-			if !finite64(pt) {
+			if !finite64(pt) || pt < -65536 || pt > 65536 {
 				return ErrUITree
 			}
 		}
 	case "image":
+		if op.Token != "" || op.Color != "" || op.Width != 0 || len(op.Points) != 0 || op.Text != "" {
+			return ErrUITree
+		}
 		if !ValidUIAssetRef(op.Src) {
 			return ErrUITree
 		}
@@ -874,6 +925,9 @@ func validateUICanvasOp(op UICanvasOp) error {
 			return ErrUITree
 		}
 	case "text":
+		if op.W != 0 || op.H != 0 || len(op.Points) != 0 || op.Src != "" || op.Fit != "" {
+			return ErrUITree
+		}
 		if !textOK(op.Text, 256, true) {
 			return ErrUITree
 		}
@@ -892,6 +946,18 @@ func validContainerProps(p UIContainerProps) bool {
 		p.BorderSize < 0 || p.BorderSize > 16 || p.Radius < 0 || p.Radius > 999 ||
 		p.Shadow[0] < 0 || p.Shadow[0] > 32 || p.Shadow[1] < 0 || p.Shadow[1] > 32 ||
 		len(p.Shortcuts) > 16 || !textOK(p.Tooltip, 256, false) {
+		return false
+	}
+	if p.MaxWidth > 0 && p.MinWidth > p.MaxWidth {
+		return false
+	}
+	if p.MaxHeight > 0 && p.MinHeight > p.MaxHeight {
+		return false
+	}
+	if p.Width > 0 && ((p.MinWidth > 0 && p.Width < p.MinWidth) || (p.MaxWidth > 0 && p.Width > p.MaxWidth)) {
+		return false
+	}
+	if p.Height > 0 && ((p.MinHeight > 0 && p.Height < p.MinHeight) || (p.MaxHeight > 0 && p.Height > p.MaxHeight)) {
 		return false
 	}
 	for _, s := range p.BorderSides {
@@ -950,13 +1016,33 @@ func validButtonProps(p UIButtonProps) bool {
 	if p.PickFile != nil && !validFilePickerProps(*p.PickFile) {
 		return false
 	}
+	actions := 0
+	if p.Action != "" {
+		actions++
+	}
+	if p.PickFile != nil {
+		actions++
+	}
+	if p.ShellAction != "" {
+		actions++
+	}
+	if p.HostAction != "" {
+		actions++
+	}
+	if actions > 1 {
+		return false
+	}
+	if (p.IconOnly || p.Variant == "swatch" || p.SwatchToken != "") &&
+		strings.TrimSpace(p.Label) == "" && strings.TrimSpace(p.Tooltip) == "" {
+		return false
+	}
 	switch p.ShellAction {
 	case "":
 		if p.ShellPath != "" {
 			return false
 		}
 	case "reveal", "open":
-		if !textOK(p.ShellPath, 1024, true) {
+		if !textOK(p.ShellPath, 1024, true) || !filepath.IsAbs(p.ShellPath) || filepath.Clean(p.ShellPath) != p.ShellPath {
 			return false
 		}
 	default:
@@ -985,7 +1071,7 @@ func validButtonProps(p UIButtonProps) bool {
 }
 
 func validFilePickerProps(p UIFilePickerProps) bool {
-	if !textOK(p.Label, 120, false) || !textOK(p.Value, 1024, false) || len(p.Extensions) > 32 {
+	if !textOK(p.Label, 120, true) || !textOK(p.Value, 1024, false) || len(p.Extensions) > 32 {
 		return false
 	}
 	switch p.Mode {
@@ -1061,7 +1147,7 @@ func ValidUIVideoSrc(src string) bool {
 		return true
 	}
 	path, ok := strings.CutPrefix(src, "file:")
-	return ok && textOK(path, 1024, true)
+	return ok && textOK(path, 1024, true) && filepath.IsAbs(path) && filepath.Clean(path) == path
 }
 
 func finiteNonNeg32(v float32) bool {
