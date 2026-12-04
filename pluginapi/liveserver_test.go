@@ -114,6 +114,7 @@ func TestUISessionRenderConcurrentOrder(t *testing.T) {
 	var mu sync.Mutex
 	var revs []uint64
 	s := &UISession{
+		opened: true,
 		write: func(m Message) error {
 			tree, err := DecodeTree(m.Params)
 			if err != nil {
@@ -148,5 +149,147 @@ func TestUISessionRenderConcurrentOrder(t *testing.T) {
 		if revs[i] <= revs[i-1] {
 			t.Fatalf("out-of-order revisions on wire: %v", revs)
 		}
+	}
+}
+
+type raceOpenLiveUI struct {
+	preOpenErr  error
+	openStarted chan struct{}
+	renderDone  chan struct{}
+	stopStress  chan struct{}
+}
+
+func (r *raceOpenLiveUI) Open(ctx context.Context, p UIOpenParams, s *UISession) (UITree, error) {
+	close(r.openStarted)
+	// Concurrent Render before Open returns must be rejected with ErrProtocol
+	// and never race ahead of ui.open's reply on the wire.
+	r.preOpenErr = s.Render(UITree{Root: UINode{ID: "early", Kind: UINodeColumn}})
+	go func() {
+		// Actively stress Render across the Open return / openAndReply boundary.
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-r.stopStress:
+				return
+			default:
+			}
+			_ = s.Render(UITree{Root: UINode{ID: "race", Kind: UINodeColumn}})
+		}
+	}()
+	<-r.renderDone
+	return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
+}
+
+func (r *raceOpenLiveUI) Event(ctx context.Context, ev UIEvent, s *UISession) error {
+	if ev.Kind == UIEventClick {
+		panic("boom event")
+	}
+	return nil
+}
+
+type panicInspectRunner struct{}
+
+func (panicInspectRunner) Run(ctx context.Context, p RunParams, emit func(Progress) error) (RunResult, error) {
+	return RunResult{JobID: p.JobID, Outputs: []string{}, Summary: "ok"}, nil
+}
+
+func (panicInspectRunner) Inspect(ctx context.Context, p InspectParams) (InspectResult, error) {
+	panic("boom inspect")
+}
+
+func TestServeLiveOpenRenderRaceAndPanicRecovery(t *testing.T) {
+	inRead, inWrite := io.Pipe()
+	outRead, outWrite := io.Pipe()
+
+	id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
+	live := &raceOpenLiveUI{
+		openStarted: make(chan struct{}),
+		renderDone:  make(chan struct{}),
+		stopStress:  make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- ServeLive(context.Background(), inRead, outWrite, id, panicInspectRunner{}, live)
+	}()
+
+	send := func(m Message) {
+		t.Helper()
+		if err := WriteMessage(inWrite, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader := bufio.NewReader(outRead)
+	recv := func() Message {
+		t.Helper()
+		m, err := ReadMessage(reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+
+	initParams, _ := json.Marshal(id)
+	send(Message{JSONRPC: "2.0", ID: 1, Method: MethodInitialize, Params: initParams})
+	if r1 := recv(); r1.ID != 1 || r1.Error != nil {
+		t.Fatalf("unexpected init reply: %+v", r1)
+	}
+
+	openParams, _ := json.Marshal(UIOpenParams{Tool: "echo", Viewport: UIViewport{Width: 800, Height: 600}})
+	send(Message{JSONRPC: "2.0", ID: 2, Method: MethodUIOpen, Params: openParams})
+	<-live.openStarted
+	close(live.renderDone)
+
+	r2 := recv()
+	if r2.ID != 2 || r2.Error != nil {
+		t.Fatalf("expected ui.open reply ID=2 first, got %+v", r2)
+	}
+	if live.preOpenErr != ErrProtocol {
+		t.Fatalf("expected pre-open Render to return ErrProtocol, got %v", live.preOpenErr)
+	}
+	// Drain any post-open ui.tree pushed by the stress goroutine before sending Inspect.
+	var r3 Message
+	inpSent := false
+	for {
+		if !inpSent {
+			inspParams, _ := json.Marshal(InspectParams{Tool: "echo", Inputs: map[string][]string{}, Settings: map[string]string{}})
+			send(Message{JSONRPC: "2.0", ID: 3, Method: MethodInspect, Params: inspParams})
+			inpSent = true
+		}
+		m := recv()
+		if m.Method == MethodUITree {
+			continue
+		}
+		r3 = m
+		break
+	}
+	if r3.ID != 3 || r3.Error == nil || r3.Error.Code != -32000 {
+		t.Fatalf("expected recovered inspect error -32000, got %+v", r3)
+	}
+
+	// Run + post-completion MethodCancel must not kill ServeLive.
+	close(live.stopStress)
+	runParams, _ := json.Marshal(RunParams{JobID: "job-1", Tool: "echo", Action: "run", Inputs: map[string][]string{}, Settings: map[string]string{}})
+	send(Message{JSONRPC: "2.0", ID: 4, Method: MethodRun, Params: runParams})
+	var r4 Message
+	for {
+		m := recv()
+		if m.Method == MethodUITree {
+			continue
+		}
+		r4 = m
+		break
+	}
+	if r4.ID != 4 || r4.Error != nil {
+		t.Fatalf("unexpected run reply: %+v", r4)
+	}
+	cancelParams, _ := json.Marshal(CancelParams{JobID: "job-1"})
+	send(Message{JSONRPC: "2.0", Method: MethodCancel, Params: cancelParams})
+
+	// Panicking Event must be recovered cleanly.
+	evParams, _ := json.Marshal(UIEvent{Rev: 1, Node: "btn", Kind: UIEventClick})
+	send(Message{JSONRPC: "2.0", Method: MethodUIEvent, Params: evParams})
+	if err := <-done; err == nil {
+		t.Fatal("expected ServeLive to exit with error on panicked Event")
 	}
 }

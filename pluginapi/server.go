@@ -92,7 +92,13 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 		result RunResult
 		err    error
 	}
+	type inspectCompletion struct {
+		id     uint64
+		result InspectResult
+		err    error
+	}
 	completed := make(chan completion, 1)
+	inspectDone := make(chan inspectCompletion, 4)
 	initialized := false
 	var levelVar *slog.LevelVar
 	baseLogger, hasExplicitLogger := loggerFromContextExplicit(ctx)
@@ -122,6 +128,14 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 				if errors.Is(done.err, context.Canceled) {
 					failure = &RPCError{Code: -32800, Message: "Action canceled"}
 				}
+			}
+			if err := reply(done.id, done.result, failure); err != nil {
+				return err
+			}
+		case done := <-inspectDone:
+			var failure *RPCError
+			if done.err != nil {
+				failure = &RPCError{Code: -32000, Message: "Inspect failed"}
 			}
 			if err := reply(done.id, done.result, failure); err != nil {
 				return err
@@ -164,15 +178,26 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 					levelVar.Set(ParseLogLevel(p.Settings[SettingLogLevel]))
 				}
 				inspLogger := baseLogger.With("tool", string(p.Tool))
-				res, err := inspector.Inspect(WithLogger(ctx, inspLogger), p)
-				var failure *RPCError
-				if err != nil {
-					inspLogger.Error("inspect failed", "err", RedactString(err.Error()))
-					failure = &RPCError{Code: -32000, Message: "Inspect failed"}
-				}
-				if err := reply(m.ID, res, failure); err != nil {
-					return err
-				}
+				reqID := m.ID
+				workers.Go(func() {
+					defer func() {
+						if r := recover(); r != nil {
+							inspLogger.Error("plugin inspect panicked", "panic", RedactString(fmt.Sprint(r)))
+							select {
+							case inspectDone <- inspectCompletion{id: reqID, err: errors.New("inspect panicked")}:
+							case <-ctx.Done():
+							}
+						}
+					}()
+					res, err := inspector.Inspect(WithLogger(ctx, inspLogger), p)
+					if err != nil {
+						inspLogger.Error("inspect failed", "err", RedactString(err.Error()))
+					}
+					select {
+					case inspectDone <- inspectCompletion{id: reqID, result: res, err: err}:
+					case <-ctx.Done():
+					}
+				})
 			case MethodRun:
 				var p RunParams
 				if !initialized || activeID != "" || m.ID == 0 ||
@@ -225,8 +250,13 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.Writer, identity 
 				})
 			case MethodCancel:
 				var p CancelParams
-				if !initialized || m.ID != 0 || DecodePayload(m.Params, &p) != nil ||
-					!ValidJobID(p.JobID) || p.JobID != activeID {
+				if !initialized || m.ID != 0 || DecodePayload(m.Params, &p) != nil || !ValidJobID(p.JobID) {
+					return ErrProtocol
+				}
+				if activeID == "" {
+					continue // ignore post-completion cancel race
+				}
+				if p.JobID != activeID {
 					return ErrProtocol
 				}
 				activeCancel()
