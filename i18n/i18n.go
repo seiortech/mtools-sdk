@@ -42,22 +42,34 @@ type Translator interface {
 }
 
 // NormalizeLang returns a normalized Lang code from an arbitrary string or OS locale.
+// Returns "" if raw contains path traversal or control characters.
 func NormalizeLang(raw string) Lang {
 	raw = strings.ToLower(strings.TrimSpace(raw))
 	if raw == "" {
 		return LangEN
 	}
-	if strings.HasPrefix(raw, "id") || strings.Contains(raw, "indonesia") {
-		return LangID
+	if strings.ContainsAny(raw, "/\\") || strings.Contains(raw, "..") {
+		return ""
 	}
-	if strings.HasPrefix(raw, "en") || strings.Contains(raw, "english") {
-		return LangEN
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return ""
+		}
 	}
 	// Strip region/encoding suffixes (e.g. "ja_JP.UTF-8" -> "ja", "fr-FR" -> "fr").
-	if idx := strings.IndexAny(raw, "_-.@"); idx > 0 {
-		raw = raw[:idx]
+	base := raw
+	if idx := strings.IndexAny(raw, "_-.@"); idx == 0 {
+		return ""
+	} else if idx > 0 {
+		base = raw[:idx]
 	}
-	return Lang(raw)
+	if base == "id" || strings.Contains(raw, "indonesia") {
+		return LangID
+	}
+	if base == "en" || strings.Contains(raw, "english") {
+		return LangEN
+	}
+	return Lang(base)
 }
 
 // Catalog holds JSON-loaded translations for one scope (app shell or a single plugin).
@@ -107,8 +119,14 @@ func (c *Catalog) LoadFS(fsys fs.FS, dir string) error {
 	return nil
 }
 
-// LoadDir reads all *.json files from a filesystem directory if it exists.
-// Missing directories are ignored without error.
+const (
+	maxLocaleDirFiles      = 64
+	maxLocaleDirTotalBytes = 2 << 20 // 2 MiB
+)
+
+// LoadDir reads up to 64 regular *.json files (2 MiB aggregate) from a
+// filesystem directory if it exists. Missing directories are ignored without
+// error, and malformed individual files are skipped without failing valid ones.
 func (c *Catalog) LoadDir(dir string) error {
 	if strings.TrimSpace(dir) == "" {
 		return nil
@@ -120,17 +138,33 @@ func (c *Catalog) LoadDir(dir string) error {
 		}
 		return err
 	}
+	var loadedFiles int
+	var totalBytes int64
 	for _, entry := range entries {
+		if loadedFiles >= maxLocaleDirFiles {
+			break
+		}
 		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".json") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		size := info.Size()
+		if size < 0 || totalBytes+size > maxLocaleDirTotalBytes {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return err
+			continue
 		}
-		if err := c.LoadBytes(entry.Name(), data); err != nil {
-			return fmt.Errorf("load locale %s: %w", entry.Name(), err)
+		if int64(len(data)) > maxLocaleDirTotalBytes-totalBytes {
+			continue
 		}
+		totalBytes += int64(len(data))
+		loadedFiles++
+		_ = c.LoadBytes(entry.Name(), data)
 	}
 	return nil
 }
@@ -152,7 +186,8 @@ func (c *Catalog) LoadBytes(filename string, data []byte) error {
 		return errors.New("locale code is required")
 	}
 	lf.Meta.Code = code
-	if strings.TrimSpace(lf.Meta.Name) == "" {
+	hasExplicitName := strings.TrimSpace(lf.Meta.Name) != ""
+	if !hasExplicitName {
 		lf.Meta.Name = strings.ToUpper(string(code))
 	}
 	if lf.Strings == nil {
@@ -162,7 +197,7 @@ func (c *Catalog) LoadBytes(filename string, data []byte) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if existing, ok := c.locales[code]; ok {
-		if lf.Meta.Name != "" {
+		if hasExplicitName || strings.TrimSpace(existing.Meta.Name) == "" {
 			existing.Meta.Name = lf.Meta.Name
 		}
 		if lf.Meta.Author != "" {

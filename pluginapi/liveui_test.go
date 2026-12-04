@@ -760,3 +760,52 @@ func TestLiveUIHardeningRegressions(t *testing.T) {
 		t.Fatalf("expected non-collapsed split with Size < Min to fail, got %v", err)
 	}
 }
+
+func TestDecodePropsStrictness(t *testing.T) {
+	// Valid nested props decode cleanly.
+	validNode := UINode{
+		ID:   "b1",
+		Kind: UINodeButton,
+		Props: map[string]json.RawMessage{
+			"label":   json.RawMessage(`"Save"`),
+			"variant": json.RawMessage(`"primary"`),
+		},
+	}
+	bp, err := DecodeProps[UIButtonProps](validNode)
+	if err != nil || bp.Label != "Save" || bp.Variant != "primary" {
+		t.Fatalf("DecodeProps valid failed: %+v, err=%v", bp, err)
+	}
+
+	// Unknown field rejected.
+	if _, err := DecodeProps[UIButtonProps](UINode{
+		ID:   "b2",
+		Kind: UINodeButton,
+		Props: map[string]json.RawMessage{
+			"unknown_field": json.RawMessage(`"x"`),
+		},
+	}); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected ErrUITree for unknown prop, got %v", err)
+	}
+
+	// Null value rejected.
+	if _, err := DecodeProps[UIButtonProps](UINode{
+		ID:   "b3",
+		Kind: UINodeButton,
+		Props: map[string]json.RawMessage{
+			"label": json.RawMessage(`null`),
+		},
+	}); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected ErrUITree for null prop, got %v", err)
+	}
+
+	// Trailing JSON rejected.
+	if _, err := DecodeProps[UIButtonProps](UINode{
+		ID:   "b4",
+		Kind: UINodeButton,
+		Props: map[string]json.RawMessage{
+			"label": json.RawMessage(`"ok" "extra"`),
+		},
+	}); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected ErrUITree for trailing JSON, got %v", err)
+	}
+}

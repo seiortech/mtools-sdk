@@ -113,3 +113,38 @@ func TestButtonsAndControlsHeightAlignment(t *testing.T) {
 		t.Errorf("expected SecondaryButton height 36 DIP, got %f", sec.Bounds.H)
 	}
 }
+
+func TestDangerButtonClickAndDisabled(t *testing.T) {
+	clicked := false
+	disabled := false
+	tt := ui.NewTester(func(c *ui.Context) {
+		DangerButton(c, "Delete", func() {
+			clicked = true
+		}).Disabled(disabled)
+	}, 200, 200)
+
+	tt.Frame()
+	if err := tt.Click("Delete"); err != nil {
+		t.Fatalf("Click failed: %v", err)
+	}
+	tt.Frame()
+	if !clicked {
+		t.Fatalf("expected DangerButton click handler to be invoked")
+	}
+
+	clicked = false
+	disabled = true
+	tt.Frame()
+	_ = tt.Click("Delete")
+	tt.Frame()
+	if clicked {
+		t.Fatalf("expected disabled DangerButton not to invoke click handler")
+	}
+}
+
+func TestLogoDefaultRadiusSquare(t *testing.T) {
+	cfg := DefaultLogoConfig()
+	if cfg.Radius != [4]float32{0, 0, 0, 0} {
+		t.Fatalf("expected square corners [0,0,0,0], got %v", cfg.Radius)
+	}
+}

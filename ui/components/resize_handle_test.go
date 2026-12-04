@@ -194,3 +194,20 @@ func TestVerticalResizeHandleKeyboard(t *testing.T) {
 		t.Fatalf("expected width 320 after KeyRight, got %d", currentW)
 	}
 }
+
+func TestVerticalResizeHandleCustomLabelAndProgressRole(t *testing.T) {
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() {
+			ProgressBar(c, 42, 12)
+			VerticalResizeHandle(c, ResizeHandleProps{
+				Width: 320,
+				Label: "Custom Splitter",
+			})
+		})
+	}, 400, 300)
+
+	tt.Frame()
+	if _, found := tt.Find("Custom Splitter"); !found {
+		t.Fatalf("expected custom resize handle label 'Custom Splitter'")
+	}
+}

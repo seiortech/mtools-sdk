@@ -197,7 +197,7 @@ func AsciiLogo(c *ui.Context, st *AsciiLogoState) ui.Element {
 			p.Text(r.X+pt.X, r.Y+pt.Y, string(pt.Char), fontSize, col)
 		}
 
-		if moving || over {
+		if !reduceMotion && (moving || over) {
 			p.AnimationFrame()
 		}
 	})

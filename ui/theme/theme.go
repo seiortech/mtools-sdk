@@ -68,42 +68,125 @@ var (
 	cachedDarkTheme  = buildSageTheme(true)
 )
 
-func setDarkTokens(dark bool) {
-	if dark {
-		Ground = ui.Hex("#1F2822")
-		Paper = ui.Hex("#33422F")
-		Ink = ui.Hex("#F7F9F3")
-		InkMuted = PaleSage
-		Accent = PaleSage
-		AccentHover = MistSage
-		AccentPressed = Sage
-		OnField = ui.Hex("#1F2822")
-		SurfaceHover = ui.Hex("#3E513B")
-		SurfacePressed = ui.Hex("#1F2822")
-		FieldSupport = ui.Hex("#3E513B")
-		Selection = ui.RGBA(181, 199, 174, 0.25)
-		Scrollbar = ui.RGBA(247, 249, 243, 0.35)
-		Quiet = MidSage
-		BorderQuiet = MidSage
-		Field = Sage
-	} else {
-		Ground = MistSage
-		Paper = ui.Hex("#F7F9F3")
-		Ink = ui.Hex("#1F2822")
-		InkMuted = DeepSage
-		Accent = DeepSage
-		AccentHover = ui.Hex("#3E513B")
-		AccentPressed = ui.Hex("#33422F")
-		OnField = ui.Hex("#F7F9F3")
-		SurfaceHover = ui.Hex("#E8EEE5")
-		SurfacePressed = MistSage
-		FieldSupport = PaleSage
-		Selection = ui.RGBA(74, 93, 69, 0.18)
-		Scrollbar = ui.RGBA(31, 40, 34, 0.35)
-		Quiet = Sage
-		BorderQuiet = Sage
-		Field = MidSage
+// Palette is an immutable snapshot of Sage Garden color tokens for a given
+// brightness mode. Prefer PaletteFor over reading mutable package globals from
+// background goroutines.
+type Palette struct {
+	Dark           bool
+	DeepSage       ui.Color
+	MidSage        ui.Color
+	Sage           ui.Color
+	PaleSage       ui.Color
+	MistSage       ui.Color
+	Danger         ui.Color
+	Warning        ui.Color
+	Success        ui.Color
+	OnStatus       ui.Color
+	Ground         ui.Color
+	Paper          ui.Color
+	Ink            ui.Color
+	InkMuted       ui.Color
+	Accent         ui.Color
+	AccentHover    ui.Color
+	AccentPressed  ui.Color
+	OnField        ui.Color
+	SurfaceHover   ui.Color
+	SurfacePressed ui.Color
+	FieldSupport   ui.Color
+	Selection      ui.Color
+	Scrollbar      ui.Color
+	Quiet          ui.Color
+	BorderQuiet    ui.Color
+	Field          ui.Color
+}
+
+var (
+	lightPalette = Palette{
+		Dark:           false,
+		DeepSage:       DeepSage,
+		MidSage:        MidSage,
+		Sage:           Sage,
+		PaleSage:       PaleSage,
+		MistSage:       MistSage,
+		Danger:         Danger,
+		Warning:        Warning,
+		Success:        Success,
+		OnStatus:       OnStatus,
+		Ground:         MistSage,
+		Paper:          ui.Hex("#F7F9F3"),
+		Ink:            ui.Hex("#1F2822"),
+		InkMuted:       DeepSage,
+		Accent:         DeepSage,
+		AccentHover:    ui.Hex("#3E513B"),
+		AccentPressed:  ui.Hex("#33422F"),
+		OnField:        ui.Hex("#F7F9F3"),
+		SurfaceHover:   ui.Hex("#E8EEE5"),
+		SurfacePressed: MistSage,
+		FieldSupport:   PaleSage,
+		Selection:      ui.RGBA(74, 93, 69, 0.18),
+		Scrollbar:      ui.RGBA(31, 40, 34, 0.35),
+		Quiet:          Sage,
+		BorderQuiet:    Sage,
+		Field:          MidSage,
 	}
+
+	darkPalette = Palette{
+		Dark:           true,
+		DeepSage:       DeepSage,
+		MidSage:        MidSage,
+		Sage:           Sage,
+		PaleSage:       PaleSage,
+		MistSage:       MistSage,
+		Danger:         Danger,
+		Warning:        Warning,
+		Success:        Success,
+		OnStatus:       OnStatus,
+		Ground:         ui.Hex("#1F2822"),
+		Paper:          ui.Hex("#33422F"),
+		Ink:            ui.Hex("#F7F9F3"),
+		InkMuted:       PaleSage,
+		Accent:         PaleSage,
+		AccentHover:    MistSage,
+		AccentPressed:  Sage,
+		OnField:        ui.Hex("#1F2822"),
+		SurfaceHover:   ui.Hex("#3E513B"),
+		SurfacePressed: ui.Hex("#1F2822"),
+		FieldSupport:   ui.Hex("#3E513B"),
+		Selection:      ui.RGBA(181, 199, 174, 0.25),
+		Scrollbar:      ui.RGBA(247, 249, 243, 0.35),
+		Quiet:          MidSage,
+		BorderQuiet:    MidSage,
+		Field:          Sage,
+	}
+)
+
+// PaletteFor returns an immutable Sage Garden color palette for the requested
+// brightness mode without mutating or reading package-level globals.
+func PaletteFor(dark bool) Palette {
+	if dark {
+		return darkPalette
+	}
+	return lightPalette
+}
+
+func setDarkTokens(dark bool) {
+	p := PaletteFor(dark)
+	Ground = p.Ground
+	Paper = p.Paper
+	Ink = p.Ink
+	InkMuted = p.InkMuted
+	Accent = p.Accent
+	AccentHover = p.AccentHover
+	AccentPressed = p.AccentPressed
+	OnField = p.OnField
+	SurfaceHover = p.SurfaceHover
+	SurfacePressed = p.SurfacePressed
+	FieldSupport = p.FieldSupport
+	Selection = p.Selection
+	Scrollbar = p.Scrollbar
+	Quiet = p.Quiet
+	BorderQuiet = p.BorderQuiet
+	Field = p.Field
 }
 
 // SetMode sets the configured theme mode.

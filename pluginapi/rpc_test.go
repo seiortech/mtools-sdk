@@ -207,3 +207,27 @@ func TestRPCValidationRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestWriteMessageEnvelopeAndReadMessageSplit(t *testing.T) {
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, Message{JSONRPC: "1.0", Method: "ping", Params: json.RawMessage(`{}`)}); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("expected ErrProtocol for bad jsonrpc version, got %v", err)
+	}
+	if _, err := DecodeMessage([]byte(`{"jsonrpc":"2.0","id":0,"method":"progress","params":{}}`)); !errors.Is(err, ErrProtocol) {
+		t.Fatalf("expected ErrProtocol for explicit id:0, got %v", err)
+	}
+
+	longMsg := strings.Repeat("a", 5000)
+	params, _ := json.Marshal(map[string]string{"text": longMsg})
+	want := Message{JSONRPC: "2.0", ID: 7, Method: "echo", Params: params}
+	if err := WriteMessage(&buf, want); err != nil {
+		t.Fatalf("WriteMessage: %v", err)
+	}
+	got, err := ReadMessage(bufio.NewReaderSize(&buf, 256))
+	if err != nil {
+		t.Fatalf("ReadMessage across multiple buffers: %v", err)
+	}
+	if got.ID != want.ID || got.Method != want.Method || !bytes.Equal(got.Params, want.Params) {
+		t.Fatalf("roundtrip mismatch: got %+v, want %+v", got, want)
+	}
+}

@@ -162,3 +162,45 @@ func TestHistoryPanelHeaderButtonsAndShowHide(t *testing.T) {
 		t.Fatalf("expected customClicked == true")
 	}
 }
+
+func TestHistoryPanelVirtualizedListAndLabels(t *testing.T) {
+	var listState ui.ListState
+	deletedID := ""
+	dismissed := false
+
+	items := []HistoryCardItem{
+		{Key: "k1", ID: "1", Title: "Alpha", FilePath: "/tmp/a"},
+		{Key: "k2", ID: "2", Title: "Beta", FilePath: "/tmp/b"},
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		HistoryPanel(c, HistoryPanelProps{
+			Title:             "History",
+			Count:             len(items),
+			Items:             items,
+			ListState:         &listState,
+			ToastMessage:      "Missing file",
+			DeleteLabel:       "Delete item",
+			DismissToastLabel: "Close toast",
+			OnDismissToast:    func() { dismissed = true },
+			OnDelete:          func(id string) { deletedID = id },
+		})
+	}, 320, 500)
+
+	tt.Frame()
+	if !tt.HasText("Alpha") || !tt.HasText("Beta") {
+		t.Fatalf("expected virtualized items Alpha and Beta")
+	}
+	if err := tt.Click("Close toast"); err != nil {
+		t.Fatalf("Click 'Close toast' failed: %v", err)
+	}
+	if !dismissed {
+		t.Fatalf("expected toast dismiss callback called via accessible label")
+	}
+	if err := tt.Click("Delete item"); err != nil {
+		t.Fatalf("Click 'Delete item' failed: %v", err)
+	}
+	if deletedID == "" {
+		t.Fatalf("expected delete callback called via accessible label")
+	}
+}

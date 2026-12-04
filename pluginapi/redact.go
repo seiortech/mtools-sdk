@@ -30,7 +30,6 @@ func IsSensitiveKey(key string) bool {
 		"token",
 		"cookie",
 		"authorization",
-		"auth",
 		"apikey",
 		"api_key",
 		"api-key",
@@ -46,6 +45,24 @@ func IsSensitiveKey(key string) bool {
 	} {
 		if strings.Contains(norm, needle) {
 			return true
+		}
+	}
+	return hasDelimitedToken(norm, "auth")
+}
+
+func hasDelimitedToken(s, target string) bool {
+	start := -1
+	for i := 0; i <= len(s); i++ {
+		isAlnum := i < len(s) && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= '0' && s[i] <= '9'))
+		if isAlnum {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			if s[start:i] == target {
+				return true
+			}
+			start = -1
 		}
 	}
 	return false

@@ -111,3 +111,15 @@ func TestAsciiLogoNilGuards(t *testing.T) {
 	}, 400, 200)
 	tt.Frame()
 }
+
+func TestAsciiLogoReduceMotion(t *testing.T) {
+	st := &AsciiLogoState{}
+	tt := ui.NewTester(func(c *ui.Context) {
+		AsciiLogo(c, st)
+	}, 400, 200)
+	tt.SetPreferences(ui.Preferences{ReduceMotion: true})
+	tt.Frame()
+	if len(st.Particles) == 0 {
+		t.Fatalf("expected particles initialized under ReduceMotion")
+	}
+}

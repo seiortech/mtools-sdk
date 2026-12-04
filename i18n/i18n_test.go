@@ -49,3 +49,64 @@ func TestCatalogTranslatorAndDynamicJSON(t *testing.T) {
 		t.Fatalf("expected key fallback, got %q", got)
 	}
 }
+
+func TestNormalizeLangBoundariesAndSafety(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want Lang
+	}{
+		{"", LangEN},
+		{"id", LangID},
+		{"id-ID", LangID},
+		{"id_ID.UTF-8", LangID},
+		{"indonesian", LangID},
+		{"ido", Lang("ido")},
+		{"en", LangEN},
+		{"en_US.UTF-8", LangEN},
+		{"english", LangEN},
+		{"eng", Lang("eng")},
+		{"../en", ""},
+		{"id/foo", ""},
+		{"id\\bar", ""},
+		{"id\x00", ""},
+		{".hidden", ""},
+	}
+	for _, tc := range cases {
+		if got := NormalizeLang(tc.raw); got != tc.want {
+			t.Errorf("NormalizeLang(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestLoadBytesPreservesExistingMetaName(t *testing.T) {
+	cat := NewCatalog()
+	if err := cat.LoadBytes("en.json", []byte(`{"meta":{"code":"en","name":"English"},"strings":{"a":"A"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.LoadBytes("en.json", []byte(`{"meta":{"code":"en"},"strings":{"b":"B"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if got := cat.DisplayName(LangEN); got != "English" {
+		t.Fatalf("expected existing Meta.Name 'English' preserved, got %q", got)
+	}
+	if got := cat.T(LangEN, "b"); got != "B" {
+		t.Fatalf("expected merged key 'b' = 'B', got %q", got)
+	}
+}
+
+func TestLoadDirSkipsMalformedAndBoundsFiles(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bad.json"), []byte(`{not valid json`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "fr.json"), []byte(`{"meta":{"code":"fr","name":"Français"},"strings":{"hi":"Bonjour"}}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cat := NewCatalog()
+	if err := cat.LoadDir(dir); err != nil {
+		t.Fatalf("LoadDir should skip malformed files, got error: %v", err)
+	}
+	if got := cat.T("fr", "hi"); got != "Bonjour" {
+		t.Fatalf("expected valid locale loaded despite malformed sibling, got %q", got)
+	}
+}

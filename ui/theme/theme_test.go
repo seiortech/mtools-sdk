@@ -82,3 +82,22 @@ func TestThemeModesAndTokens(t *testing.T) {
 	// Restore Light mode for subsequent tests
 	Apply(nil, ModeLight)
 }
+
+func TestPaletteForImmutability(t *testing.T) {
+	Apply(nil, ModeLight)
+	light := PaletteFor(false)
+	dark := PaletteFor(true)
+
+	if light.Dark || !dark.Dark {
+		t.Fatalf("unexpected Dark flags: light=%v dark=%v", light.Dark, dark.Dark)
+	}
+	if light.Ground != MistSage || dark.Ground != ui.Hex("#1F2822") {
+		t.Fatalf("unexpected Ground colors: light=%v dark=%v", light.Ground, dark.Ground)
+	}
+	if light.Paper != ui.Hex("#F7F9F3") || dark.Paper != ui.Hex("#33422F") {
+		t.Fatalf("unexpected Paper colors: light=%v dark=%v", light.Paper, dark.Paper)
+	}
+	if Ground != MistSage {
+		t.Fatalf("PaletteFor(true) must not mutate package global Ground, got %v", Ground)
+	}
+}

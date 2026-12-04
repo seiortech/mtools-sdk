@@ -1,12 +1,16 @@
 package tool
 
-import "time"
+import (
+	"time"
+
+	"github.com/seiortech/mtools-sdk/pluginapi"
+)
 
 // PluginID identifies a plugin by reverse-DNS notation.
-type PluginID string
+type PluginID = pluginapi.PluginID
 
 // ToolID identifies a tool within a plugin.
-type ToolID string
+type ToolID = pluginapi.ToolID
 
 // ToolMeta describes a user-facing tool.
 type ToolMeta struct {

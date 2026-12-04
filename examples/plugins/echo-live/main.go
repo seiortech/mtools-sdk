@@ -12,11 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
 type echoLive struct {
+	mu       sync.Mutex
 	draft    string
 	history  []string
 	selected string
@@ -35,11 +37,30 @@ func main() {
 		selected: "item_0",
 	}
 	runner := pluginapi.RunnerFunc(func(ctx context.Context, p pluginapi.RunParams, emit func(pluginapi.Progress) error) (pluginapi.RunResult, error) {
+		if p.Action != "save_history" {
+			return pluginapi.RunResult{}, fmt.Errorf("unknown action %q", p.Action)
+		}
+		if err := ctx.Err(); err != nil {
+			return pluginapi.RunResult{}, err
+		}
+		lines := app.snapshotHistory()
+		outDir := strings.TrimSpace(p.Settings["output_dir"])
+		if outDir == "" {
+			outDir = os.TempDir()
+		}
+		if err := os.MkdirAll(outDir, 0755); err != nil {
+			return pluginapi.RunResult{}, err
+		}
+		outPath := filepath.Join(outDir, fmt.Sprintf("echo-live-history-%s.txt", p.JobID))
+		content := strings.Join(lines, "\n") + "\n"
+		if err := os.WriteFile(outPath, []byte(content), 0644); err != nil {
+			return pluginapi.RunResult{}, err
+		}
 		_ = emit(pluginapi.Progress{JobID: p.JobID, Done: 1, Total: 1, Unit: "actions", Message: "Saved echo log"})
 		return pluginapi.RunResult{
 			JobID:   p.JobID,
-			Outputs: []string{},
-			Summary: "Saved echo log via live action.",
+			Outputs: []string{outPath},
+			Summary: fmt.Sprintf("Saved %d echo history entries to %s.", len(lines), outPath),
 		}, nil
 	})
 	if err := pluginapi.ServeLive(context.Background(), os.Stdin, os.Stdout, identity, runner, app); err != nil {
@@ -47,40 +68,72 @@ func main() {
 	}
 }
 
+func (e *echoLive) snapshotHistory() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]string, len(e.history))
+	copy(out, e.history)
+	return out
+}
+
 func (e *echoLive) Open(_ context.Context, _ pluginapi.UIOpenParams, s *pluginapi.UISession) (pluginapi.UITree, error) {
 	s.Logger().Info("echo-live workspace opened", "component", "echo_live")
-	e.writeCard(s.AssetsDir(), "card_0.png", len(e.history))
+	e.mu.Lock()
+	count := len(e.history)
 	e.cardName = "card_0.png"
-	return e.buildTree(), nil
+	tree := e.buildTreeLocked()
+	e.mu.Unlock()
+
+	if err := e.writeCard(s.AssetsDir(), "card_0.png", count); err != nil {
+		s.Logger().Warn("failed to write initial echo card", "error", err)
+	}
+	return tree, nil
 }
 
 func (e *echoLive) Event(_ context.Context, ev pluginapi.UIEvent, s *pluginapi.UISession) error {
 	switch {
 	case ev.Node == "input" && ev.Kind == pluginapi.UIEventChange:
+		e.mu.Lock()
 		e.draft = ev.Value
+		e.mu.Unlock()
 		return nil
 	case (ev.Node == "echo_btn" && ev.Kind == pluginapi.UIEventClick) ||
 		(ev.Node == "input" && ev.Kind == pluginapi.UIEventSubmit):
+		e.mu.Lock()
 		msg := strings.TrimSpace(e.draft)
 		if msg == "" {
+			e.mu.Unlock()
 			return nil
 		}
 		e.history = append(e.history, msg)
-		e.selected = fmt.Sprintf("item_%d", len(e.history)-1)
-		e.cardName = fmt.Sprintf("card_%d.png", len(e.history))
-		e.writeCard(s.AssetsDir(), e.cardName, len(e.history))
-		s.Logger().Info("echo message added", "component", "echo_live", "count", len(e.history))
-		return s.Render(e.buildTree())
+		count := len(e.history)
+		e.selected = fmt.Sprintf("item_%d", count-1)
+		prevCard := e.cardName
+		newCard := fmt.Sprintf("card_%d.png", count)
+		e.cardName = newCard
+		tree := e.buildTreeLocked()
+		e.mu.Unlock()
+
+		if err := e.writeCard(s.AssetsDir(), newCard, count); err != nil {
+			s.Logger().Warn("failed to write echo card", "error", err)
+		} else if prevCard != "" && prevCard != newCard && s.AssetsDir() != "" {
+			_ = os.Remove(filepath.Join(s.AssetsDir(), prevCard))
+		}
+		s.Logger().Info("echo message added", "component", "echo_live", "count", count)
+		return s.Render(tree)
 	case ev.Node == "history" && ev.Kind == pluginapi.UIEventSelect:
+		e.mu.Lock()
 		e.selected = ev.Value
-		return s.Render(e.buildTree())
+		tree := e.buildTreeLocked()
+		e.mu.Unlock()
+		return s.Render(tree)
 	}
 	return nil
 }
 
-func (e *echoLive) writeCard(dir, name string, count int) {
+func (e *echoLive) writeCard(dir, name string, count int) error {
 	if dir == "" {
-		return
+		return nil
 	}
 	img := image.NewRGBA(image.Rect(0, 0, 240, 80))
 	bg := color.RGBA{R: 220, G: 230, B: 213, A: 255}
@@ -96,13 +149,16 @@ func (e *echoLive) writeCard(dir, name string, count int) {
 	}
 	f, err := os.Create(filepath.Join(dir, name))
 	if err != nil {
-		return
+		return err
 	}
-	defer f.Close()
-	_ = png.Encode(f, img)
+	if err := png.Encode(f, img); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
-func (e *echoLive) buildTree() pluginapi.UITree {
+func (e *echoLive) buildTreeLocked() pluginapi.UITree {
 	items := make([]pluginapi.UINode, 0, len(e.history))
 	for i, text := range e.history {
 		items = append(items, pluginapi.UINode{

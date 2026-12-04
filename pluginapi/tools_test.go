@@ -207,3 +207,18 @@ func TestSharedToolsHardeningRegressions(t *testing.T) {
 		t.Fatal("expected backslash traversal subdir to be rejected")
 	}
 }
+
+func TestSharedToolPathSubdirs(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "tools")
+	p := NewSharedTools(map[string]string{"shared_tools_dir": shared})
+
+	got := p.SharedToolPath("model.onnx", false, "models", "v1")
+	want := filepath.Join(shared, "models", "v1", "model.onnx")
+	if got != want {
+		t.Fatalf("SharedToolPath with subdirs = %q, want %q", got, want)
+	}
+
+	if bad := p.SharedToolPath("model.onnx", false, "../escape"); bad != "" {
+		t.Fatalf("expected empty path for traversal subdir, got %q", bad)
+	}
+}

@@ -65,9 +65,10 @@ type SharedToolsProvider interface {
 
 	// SharedToolPath returns the canonical installation path inside
 	// SharedToolsDir for a managed binary or asset (appending ".exe" on Windows
-	// when isExecutable is true). Returns "" if SharedToolsDir is empty or
-	// fileName is invalid.
-	SharedToolPath(fileName string, isExecutable bool) string
+	// when isExecutable is true), optionally nested under validated relative
+	// subdirectories (for example "models"). Returns "" if SharedToolsDir is
+	// empty or fileName/subdirs are invalid.
+	SharedToolPath(fileName string, isExecutable bool, subdirs ...string) string
 
 	// SharedCacheDir returns "<SharedToolsDir>/.cache/<cacheName>" when
 	// SharedToolsDir is set, falling back to "<fallbackDataDir>/<cacheName>"
@@ -136,7 +137,7 @@ func (t *sharedTools) SharedToolsDir() string {
 	return t.sharedDir
 }
 
-func (t *sharedTools) SharedToolPath(fileName string, isExecutable bool) string {
+func (t *sharedTools) SharedToolPath(fileName string, isExecutable bool, subdirs ...string) string {
 	if t == nil || t.sharedDir == "" {
 		return ""
 	}
@@ -144,7 +145,20 @@ func (t *sharedTools) SharedToolPath(fileName string, isExecutable bool) string 
 	if !ok {
 		return ""
 	}
-	return filepath.Join(t.sharedDir, name)
+	parts := make([]string, 0, 2+len(subdirs))
+	parts = append(parts, t.sharedDir)
+	for _, sd := range subdirs {
+		if strings.TrimSpace(sd) == "" {
+			continue
+		}
+		clean, valid := sanitizeRelativeSubdir(sd)
+		if !valid {
+			return ""
+		}
+		parts = append(parts, clean)
+	}
+	parts = append(parts, name)
+	return filepath.Join(parts...)
 }
 
 func (t *sharedTools) SharedCacheDir(cacheName, fallbackDataDir string) string {

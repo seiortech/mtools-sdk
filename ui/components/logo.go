@@ -20,7 +20,7 @@ func DefaultLogoConfig() LogoConfig {
 	return LogoConfig{
 		Size:        240,
 		StrokeColor: theme.Ink,
-		Radius:      [4]float32{16, 12, 8, 4},
+		Radius:      [4]float32{0, 0, 0, 0},
 	}
 }
 

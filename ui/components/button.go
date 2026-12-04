@@ -38,8 +38,8 @@ func CircularButton(c *ui.Context, label string, onClick func()) ui.Element {
 				SingleLine()
 		})
 
-	if b.Clicked() && onClick != nil {
-		onClick()
+	if onClick != nil {
+		b.OnClick(onClick)
 	}
 
 	return b
@@ -77,8 +77,8 @@ func PrimaryButton(c *ui.Context, label string, onClick func()) ui.Element {
 				SingleLine()
 		})
 
-	if b.Clicked() && onClick != nil {
-		onClick()
+	if onClick != nil {
+		b.OnClick(onClick)
 	}
 
 	return b
@@ -116,8 +116,48 @@ func SecondaryButton(c *ui.Context, label string, onClick func()) ui.Element {
 				SingleLine()
 		})
 
-	if b.Clicked() && onClick != nil {
-		onClick()
+	if onClick != nil {
+		b.OnClick(onClick)
+	}
+
+	return b
+}
+
+// DangerButton renders a rectangular Bauhaus destructive button with Danger fill and OnStatus text.
+func DangerButton(c *ui.Context, label string, onClick func()) ui.Element {
+	b := ui.ButtonBase(c).
+		Height(36).
+		Padding(0, 18).
+		Radius(0).
+		Border(2, theme.Ink).
+		FocusRingColor(theme.Ink).
+		Justify(ui.Center).
+		AlignItems(ui.Center).
+		Label(label).
+		Cursor(ui.CursorPointer)
+
+	bg := theme.Danger
+	var shadowOff float32 = 3
+
+	if b.Pressed() {
+		bg = theme.Danger.Mix(theme.Ink, 0.30)
+		shadowOff = 1
+	} else if b.Hovered() {
+		bg = theme.Danger.Mix(theme.Ink, 0.15)
+	}
+
+	b.Background(bg).
+		Shadow(shadowOff, shadowOff, 0, 0, theme.Ink).
+		Children(func() {
+			ui.Text(c, label).
+				FontSize(14).
+				FontWeight(600).
+				TextColor(theme.OnStatus).
+				SingleLine()
+		})
+
+	if onClick != nil {
+		b.OnClick(onClick)
 	}
 
 	return b

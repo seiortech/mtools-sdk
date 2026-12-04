@@ -30,6 +30,8 @@ func ProgressBar(c *ui.Context, pct float64, height float32) {
 		Height(height).
 		FillWidth().
 		Clip().
+		Role(ui.RoleProgress).
+		Range(0, 100, float64(clamped)).
 		Border(borderW, theme.Ink).
 		Background(theme.Ground).
 		Children(func() {

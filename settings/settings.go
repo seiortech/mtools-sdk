@@ -40,6 +40,7 @@ type SettingAction struct {
 	ID          string `json:"id"`
 	Label       string `json:"label"`
 	Description string `json:"description"`
+	URL         string `json:"url,omitempty"`
 }
 
 // SettingField declares one configurable setting schema entry.

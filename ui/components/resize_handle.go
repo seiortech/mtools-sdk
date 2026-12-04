@@ -12,6 +12,7 @@ type ResizeHandleProps struct {
 	MinWidth     int
 	MaxWidth     int
 	DefaultWidth int
+	Label        string
 	OnResize     func(newWidth int)
 	OnReset      func()
 }
@@ -30,13 +31,17 @@ func VerticalResizeHandle(c *ui.Context, props ResizeHandleProps) ui.Element {
 	if defaultW <= 0 {
 		defaultW = 320
 	}
+	label := props.Label
+	if label == "" {
+		label = "Resize History Panel"
+	}
 
 	handle := ui.Box(c).
 		Width(6).
 		FillHeight().
 		Focusable().
 		Role(ui.RoleSplitter).
-		Label("Resize History Panel").
+		Label(label).
 		Cursor(ui.CursorResizeEW)
 
 	dx, _, held := handle.Dragged()

@@ -439,13 +439,6 @@ func DecodeLogEntry(line []byte) (LogEntry, bool) {
 	return entry, true
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // String helper for debugging; keeps fmt import unnecessary elsewhere.
 func (e LogEntry) String() string {
 	return fmt.Sprintf("[%s] %s", e.Level, e.Message)

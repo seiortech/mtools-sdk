@@ -162,33 +162,52 @@ func DecodePayload(data []byte, dst any) error {
 	return nil
 }
 
-func DecodeMessage(data []byte) (Message, error) {
-	var m Message
-	if err := DecodePayload(data, &m); err != nil {
-		return m, err
-	}
-	if m.JSONRPC != "2.0" {
-		return m, ErrProtocol
-	}
-	if m.ID == 0 {
-		var fields map[string]json.RawMessage
-		// Shape and syntax have already been validated above.
-		if err := json.Unmarshal(data, &fields); err != nil {
-			return m, ErrProtocol
-		}
-		if _, present := fields["id"]; present {
-			return m, ErrProtocol // notifications omit ID; explicit zero is not one
-		}
+type rpcWireMessage struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      *uint64         `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *RPCError       `json:"error,omitempty"`
+}
+
+func validateMessageEnvelope(m Message, explicitZeroID bool) error {
+	if m.JSONRPC != "2.0" || explicitZeroID {
+		return ErrProtocol
 	}
 	if m.Method != "" {
 		if !textOK(m.Method, 64, true) || len(m.Params) == 0 || len(m.Result) != 0 || m.Error != nil {
-			return m, ErrProtocol
+			return ErrProtocol
 		}
 	} else if m.ID == 0 || len(m.Params) != 0 || (len(m.Result) == 0) == (m.Error == nil) {
-		return m, ErrProtocol
+		return ErrProtocol
 	}
 	if m.Error != nil && (!textOK(m.Error.Message, 512, true) || m.Error.Code == 0) {
-		return m, ErrProtocol
+		return ErrProtocol
+	}
+	return nil
+}
+
+func DecodeMessage(data []byte) (Message, error) {
+	var wire rpcWireMessage
+	if err := DecodePayload(data, &wire); err != nil {
+		return Message{}, err
+	}
+	explicitZeroID := wire.ID != nil && *wire.ID == 0
+	var id uint64
+	if wire.ID != nil {
+		id = *wire.ID
+	}
+	m := Message{
+		JSONRPC: wire.JSONRPC,
+		ID:      id,
+		Method:  wire.Method,
+		Params:  wire.Params,
+		Result:  wire.Result,
+		Error:   wire.Error,
+	}
+	if err := validateMessageEnvelope(m, explicitZeroID); err != nil {
+		return m, err
 	}
 	return m, nil
 }
@@ -197,30 +216,44 @@ func DecodeMessage(data []byte) (Message, error) {
 // before decoding. The caller owns the reader and its cancellation mechanism.
 func ReadMessage(r *bufio.Reader) (Message, error) {
 	var data []byte
-	for len(data) < MaxMessageBytes {
-		// ReadByte uses bufio's existing buffer. ReadSlice would wait for a
-		// delimiter/full buffer even after receiving the first over-limit byte.
-		b, err := r.ReadByte()
-		if err != nil {
-			if errors.Is(err, io.EOF) && len(data) != 0 {
+	for {
+		frag, err := r.ReadSlice('\n')
+		if err == nil {
+			if len(data) == 0 {
+				if len(frag) > MaxMessageBytes {
+					return Message{}, ErrProtocol
+				}
+				return DecodeMessage(frag[:len(frag)-1])
+			}
+			if len(data)+len(frag) > MaxMessageBytes {
 				return Message{}, ErrProtocol
 			}
-			return Message{}, err
-		}
-		if b == '\n' {
+			data = append(data, frag[:len(frag)-1]...)
 			return DecodeMessage(data)
 		}
-		data = append(data, b)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if len(data)+len(frag) >= MaxMessageBytes {
+				return Message{}, ErrProtocol
+			}
+			data = append(data, frag...)
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(data)+len(frag) != 0 {
+			return Message{}, ErrProtocol
+		}
+		return Message{}, err
 	}
-	return Message{}, ErrProtocol
 }
 
 func WriteMessage(w io.Writer, m Message) error {
+	if err := validateMessageEnvelope(m, false); err != nil {
+		return err
+	}
 	data, err := json.Marshal(m)
 	if err != nil {
 		return ErrProtocol
 	}
-	if _, err := DecodeMessage(data); err != nil || len(data)+1 > MaxMessageBytes {
+	if len(data)+1 > MaxMessageBytes || !utf8.Valid(data) {
 		return ErrProtocol
 	}
 	data = append(data, '\n')

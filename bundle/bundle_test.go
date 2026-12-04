@@ -12,6 +12,8 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/seiortech/mtools-sdk/pluginapi"
@@ -224,4 +226,68 @@ func TestInspectBundleRejections(t *testing.T) {
 			t.Fatalf("expected ErrBundle for symlink, got %v", err)
 		}
 	})
+}
+
+func TestExtractAndErrors(t *testing.T) {
+	data, _ := buildSignedBundle(t, "darwin-arm64", nil)
+	vb, err := InspectBundle(context.Background(), bytes.NewReader(data), "darwin-arm64")
+	if err != nil {
+		t.Fatalf("InspectBundle: %v", err)
+	}
+
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatalf("os.OpenRoot: %v", err)
+	}
+	defer root.Close()
+
+	if err := vb.Extract(context.Background(), root); err != nil {
+		t.Fatalf("Extract: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "bin", "tool"))
+	if err != nil {
+		t.Fatalf("read extracted tool: %v", err)
+	}
+	if string(got) != "#!/bin/sh\necho ok\n" {
+		t.Fatalf("unexpected extracted content: %q", got)
+	}
+
+	// Extracting again into the same root must fail without overwriting.
+	if err := vb.Extract(context.Background(), root); err == nil {
+		t.Fatalf("expected error on second Extract into non-empty root")
+	}
+
+	// Platform mismatch -> ErrCompatibility.
+	if _, err := InspectBundle(context.Background(), bytes.NewReader(data), "linux-amd64"); !errors.Is(err, pluginapi.ErrCompatibility) {
+		t.Fatalf("expected ErrCompatibility, got %v", err)
+	}
+
+	// Canceled context -> context.Canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := InspectBundle(ctx, bytes.NewReader(data), "darwin-arm64"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from InspectBundle, got %v", err)
+	}
+	if err := vb.Extract(ctx, root); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from Extract, got %v", err)
+	}
+}
+
+func TestInspectBundleErrLimit(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for i := 0; i <= pluginapi.MaxFiles+3; i++ {
+		w, err := zw.Create("f_" + string(rune('a'+i%26)) + "_" + string(rune('a'+(i/26)%26)) + "_" + string(rune('a'+(i/676)%26)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("x"))
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InspectBundle(context.Background(), bytes.NewReader(buf.Bytes()), "darwin-arm64"); !errors.Is(err, ErrLimit) {
+		t.Fatalf("expected ErrLimit for excessive file count, got %v", err)
+	}
 }
