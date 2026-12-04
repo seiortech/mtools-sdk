@@ -317,13 +317,22 @@ func cachedStructJSONFields(t reflect.Type) map[string]reflect.Type {
 	return actual.(map[string]reflect.Type)
 }
 
+const (
+	maxManifestJSONDepth = 16
+	maxRPCJSONDepth      = 80
+)
+
 // checkJSONShape also validates RPC envelopes and typed payloads. RawMessage
 // subtrees may have arbitrary keys, but still reject duplicates/nulls/deep JSON.
 func checkJSONShape(data []byte, root reflect.Type) error {
+	return checkJSONShapeWithDepth(data, root, maxManifestJSONDepth)
+}
+
+func checkJSONShapeWithDepth(data []byte, root reflect.Type, maxDepth int) error {
 	d := json.NewDecoder(bytes.NewReader(data))
 	var value func(int, reflect.Type) error
 	value = func(depth int, shape reflect.Type) error {
-		if depth > 16 {
+		if depth > maxDepth {
 			return errors.New("JSON nesting limit")
 		}
 		for shape.Kind() == reflect.Pointer {
@@ -377,7 +386,7 @@ func checkJSONShape(data []byte, root reflect.Type) error {
 			}
 			_, err = d.Token()
 		case json.Delim('['):
-			if !dynamic && shape.Kind() != reflect.Slice {
+			if !dynamic && shape.Kind() != reflect.Slice && shape.Kind() != reflect.Array {
 				return errors.New("unexpected JSON array")
 			}
 			for d.More() {

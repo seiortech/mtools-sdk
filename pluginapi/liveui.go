@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode/utf8"
@@ -469,6 +470,9 @@ func DecodeTree(data []byte) (UITree, error) {
 	if len(data) == 0 || len(data) > MaxMessageBytes || !utf8.Valid(data) {
 		return tree, ErrUITree
 	}
+	if err := checkJSONShapeWithDepth(data, reflect.TypeFor[UITree](), maxRPCJSONDepth); err != nil {
+		return tree, ErrUITree
+	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&tree); err != nil {
@@ -489,6 +493,9 @@ func DecodeProps[T any](n UINode) (T, error) {
 	}
 	raw, err := json.Marshal(n.Props)
 	if err != nil {
+		return out, ErrUITree
+	}
+	if err := checkJSONShapeWithDepth(raw, reflect.TypeFor[T](), maxRPCJSONDepth); err != nil {
 		return out, ErrUITree
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))

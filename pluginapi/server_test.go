@@ -47,6 +47,8 @@ func TestServeCancellationAndEOF(t *testing.T) {
 	if m, err := ReadMessage(reader); err != nil || m.ID != 2 || m.Error == nil || m.Error.Code != -32800 {
 		t.Fatalf("cancel response: %v %v", m, err)
 	}
+	// Late post-completion MethodCancel must be ignored without closing Serve.
+	send(0, MethodCancel, CancelParams{JobID: "run-test"})
 	host.Close()
 	select {
 	case err := <-finished:

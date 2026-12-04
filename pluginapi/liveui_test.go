@@ -1,6 +1,7 @@
 package pluginapi
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -570,5 +571,96 @@ func TestValidateLiveUICanvasEditorProps(t *testing.T) {
 		if _, err := DecodeTree([]byte(tc.raw)); !errors.Is(err, ErrUITree) {
 			t.Fatalf("case %s: expected ErrUITree, got %v", tc.name, err)
 		}
+	}
+}
+
+func TestLiveUIDepth32WireRoundTripAndStrictShape(t *testing.T) {
+	encodeProps := func(v any) map[string]json.RawMessage {
+		t.Helper()
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out map[string]json.RawMessage
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	leaf := UINode{
+		ID:   "canvas-leaf",
+		Kind: UINodeCanvas,
+		Props: encodeProps(UICanvasProps{
+			Width:  100,
+			Height: 100,
+			Ops: []UICanvasOp{
+				{Kind: "stroke_path", Color: "#D93829", Width: 2, Points: []float64{1, 2, 3, 4}},
+			},
+		}),
+	}
+	cur := leaf
+	for d := MaxUIDepth - 1; d >= 1; d-- {
+		cur = UINode{
+			ID:   "n-" + string(rune('a'+(d%26))) + "-" + string(rune('0'+(d/26))) + "-" + string(rune('0'+(d%10))),
+			Kind: UINodeColumn,
+			Props: encodeProps(UIContainerProps{
+				BorderSides: [4]int{1, 0, 1, 0},
+				Shadow:      [2]int{2, 2},
+			}),
+			Children: []UINode{cur},
+		}
+	}
+	tree := UITree{Rev: 1, Root: cur}
+	if err := tree.Validate(); err != nil {
+		t.Fatalf("depth-%d tree.Validate failed: %v", MaxUIDepth, err)
+	}
+	raw, err := json.Marshal(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := WriteMessage(&buf, Message{JSONRPC: "2.0", Method: MethodUITree, Params: raw}); err != nil {
+		t.Fatalf("WriteMessage depth-%d tree: %v", MaxUIDepth, err)
+	}
+	msg, err := ReadMessage(bufio.NewReader(&buf))
+	if err != nil {
+		t.Fatalf("ReadMessage depth-%d tree: %v", MaxUIDepth, err)
+	}
+	decoded, err := DecodeTree(msg.Params)
+	if err != nil {
+		t.Fatalf("DecodeTree depth-%d tree: %v", MaxUIDepth, err)
+	}
+	node := decoded.Root
+	for d := 1; d < MaxUIDepth; d++ {
+		if _, err := DecodeProps[UIContainerProps](node); err != nil {
+			t.Fatalf("DecodeProps[UIContainerProps] depth %d: %v", d, err)
+		}
+		node = node.Children[0]
+	}
+	if _, err := DecodeProps[UICanvasProps](node); err != nil {
+		t.Fatalf("DecodeProps[UICanvasProps]: %v", err)
+	}
+
+	// HIGH-02: DecodeTree and DecodeProps reject trailing JSON, nulls, dupes, and case aliases.
+	badTrees := []string{
+		`{"rev":1,"root":{"id":"r","kind":"column"}}{"extra":1}`,
+		`{"rev":1,"root":{"id":"r","kind":"column","props":null}}`,
+		`{"rev":1,"root":{"id":"r","kind":"column","props":{"gap":4,"GAP":8}}}`,
+	}
+	for _, rawTree := range badTrees {
+		if _, err := DecodeTree([]byte(rawTree)); !errors.Is(err, ErrUITree) {
+			t.Fatalf("expected ErrUITree for %s, got %v", rawTree, err)
+		}
+	}
+	badNode := UINode{
+		ID:   "t",
+		Kind: UINodeText,
+		Props: map[string]json.RawMessage{
+			"text": json.RawMessage(`"ok"`),
+			"TEXT": json.RawMessage(`"dup"`),
+		},
+	}
+	if _, err := DecodeProps[UITextProps](badNode); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected ErrUITree for case-aliased props, got %v", err)
 	}
 }

@@ -23,7 +23,9 @@ type LiveUI interface {
 // asset directory ($MTOOLS_UI_ASSETS), and access the host's shared tools
 // directory and cross-plugin binary resolver.
 type UISession struct {
-	mu          sync.Mutex
+	metaMu      sync.Mutex
+	renderMu    sync.Mutex
+	opened      bool
 	rev         uint64
 	write       func(Message) error
 	assets      string
@@ -37,9 +39,9 @@ func (s *UISession) Logger() *slog.Logger {
 	if s == nil {
 		return DefaultLogger()
 	}
-	s.mu.Lock()
+	s.metaMu.Lock()
 	l := s.logger
-	s.mu.Unlock()
+	s.metaMu.Unlock()
 	if l == nil {
 		return DefaultLogger()
 	}
@@ -52,9 +54,9 @@ func (s *UISession) SetLogLevel(level string) {
 	if s == nil {
 		return
 	}
-	s.mu.Lock()
+	s.metaMu.Lock()
 	lv := s.levelVar
-	s.mu.Unlock()
+	s.metaMu.Unlock()
 	if lv != nil {
 		lv.Set(ParseLogLevel(level))
 	}
@@ -64,9 +66,9 @@ func (s *UISession) setLogger(l *slog.Logger) {
 	if s == nil || l == nil {
 		return
 	}
-	s.mu.Lock()
+	s.metaMu.Lock()
 	s.logger = l
-	s.mu.Unlock()
+	s.metaMu.Unlock()
 }
 
 // AssetsDir returns the host-provided private directory for image assets
@@ -78,9 +80,9 @@ func (s *UISession) AssetsDir() string {
 // SharedTools returns the SharedToolsProvider for this session, backed by the
 // host-forwarded settings from ui.open and $MTOOLS_SHARED_TOOLS_DIR.
 func (s *UISession) SharedTools() SharedToolsProvider {
-	s.mu.Lock()
+	s.metaMu.Lock()
 	st := s.sharedTools
-	s.mu.Unlock()
+	s.metaMu.Unlock()
 	if st == nil {
 		return NewSharedTools(nil)
 	}
@@ -94,17 +96,23 @@ func (s *UISession) SharedToolsDir() string {
 }
 
 func (s *UISession) setSharedTools(st SharedToolsProvider) {
-	s.mu.Lock()
+	s.metaMu.Lock()
 	s.sharedTools = st
-	s.mu.Unlock()
+	s.metaMu.Unlock()
 }
 
 // Render validates and pushes a full replacement UITree to the host. If
 // tree.Rev is 0, Render assigns the next monotonic revision; otherwise tree.Rev
 // must be strictly greater than any previously sent revision.
 func (s *UISession) Render(tree UITree) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s == nil {
+		return ErrProtocol
+	}
+	s.renderMu.Lock()
+	defer s.renderMu.Unlock()
+	if !s.opened {
+		return ErrProtocol
+	}
 	if tree.Rev == 0 {
 		tree.Rev = s.rev + 1
 	} else if tree.Rev <= s.rev {
@@ -124,9 +132,12 @@ func (s *UISession) Render(tree UITree) error {
 	return nil
 }
 
-func (s *UISession) adoptOpenTree(tree UITree) (UITree, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *UISession) openAndReply(id uint64, tree UITree, reply func(uint64, any, *RPCError) error) (UITree, error) {
+	s.renderMu.Lock()
+	defer s.renderMu.Unlock()
+	if s.opened {
+		return UITree{}, ErrProtocol
+	}
 	if tree.Rev == 0 {
 		tree.Rev = s.rev + 1
 	} else if tree.Rev <= s.rev {
@@ -135,7 +146,11 @@ func (s *UISession) adoptOpenTree(tree UITree) (UITree, error) {
 	if err := tree.Validate(); err != nil {
 		return UITree{}, err
 	}
+	if err := reply(id, tree, nil); err != nil {
+		return UITree{}, err
+	}
 	s.rev = tree.Rev
+	s.opened = true
 	return tree, nil
 }
 
@@ -211,7 +226,13 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 		result RunResult
 		err    error
 	}
+	type inspectCompletion struct {
+		id     uint64
+		result InspectResult
+		err    error
+	}
 	completed := make(chan completion, 1)
+	inspectDone := make(chan inspectCompletion, 4)
 	initialized := false
 	uiOpened := false
 	var activeID string
@@ -235,6 +256,14 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 				if errors.Is(done.err, context.Canceled) {
 					failure = &RPCError{Code: -32800, Message: "Action canceled"}
 				}
+			}
+			if err := reply(done.id, done.result, failure); err != nil {
+				return err
+			}
+		case done := <-inspectDone:
+			var failure *RPCError
+			if done.err != nil {
+				failure = &RPCError{Code: -32000, Message: "Inspect failed"}
 			}
 			if err := reply(done.id, done.result, failure); err != nil {
 				return err
@@ -273,7 +302,7 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 				scopedLogger := baseLogger.With("tool", string(p.Tool))
 				session.setLogger(scopedLogger)
 				openCtx := WithLogger(ctx, scopedLogger)
-				tree, err := live.Open(openCtx, p, session)
+				tree, err := callLiveOpen(openCtx, live, p, session, scopedLogger)
 				if err != nil {
 					scopedLogger.Error("live UI open failed", "err", RedactString(err.Error()))
 					if err := reply(m.ID, nil, &RPCError{Code: -32000, Message: "UI open failed"}); err != nil {
@@ -281,11 +310,8 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 					}
 					continue
 				}
-				tree, err = session.adoptOpenTree(tree)
+				tree, err = session.openAndReply(m.ID, tree, reply)
 				if err != nil {
-					return err
-				}
-				if err := reply(m.ID, tree, nil); err != nil {
 					return err
 				}
 				scopedLogger.Debug("live UI opened", "rev", tree.Rev)
@@ -295,7 +321,7 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 				if !initialized || !uiOpened || m.ID != 0 || DecodePayload(m.Params, &ev) != nil || ev.Validate() != nil {
 					return ErrProtocol
 				}
-				if err := live.Event(WithLogger(ctx, session.Logger()), ev, session); err != nil {
+				if err := callLiveEvent(WithLogger(ctx, session.Logger()), live, ev, session); err != nil {
 					session.Logger().Error("live UI event failed", "node", ev.Node, "kind", ev.Kind, "err", RedactString(err.Error()))
 					return err
 				}
@@ -321,15 +347,26 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 					session.SetLogLevel(p.Settings[SettingLogLevel])
 				}
 				inspLogger := baseLogger.With("tool", string(p.Tool))
-				res, err := inspector.Inspect(WithLogger(ctx, inspLogger), p)
-				var failure *RPCError
-				if err != nil {
-					inspLogger.Error("inspect failed", "err", RedactString(err.Error()))
-					failure = &RPCError{Code: -32000, Message: "Inspect failed"}
-				}
-				if err := reply(m.ID, res, failure); err != nil {
-					return err
-				}
+				reqID := m.ID
+				workers.Go(func() {
+					defer func() {
+						if r := recover(); r != nil {
+							inspLogger.Error("plugin inspect panicked", "panic", RedactString(fmt.Sprint(r)))
+							select {
+							case inspectDone <- inspectCompletion{id: reqID, err: errors.New("inspect panicked")}:
+							case <-ctx.Done():
+							}
+						}
+					}()
+					res, err := inspector.Inspect(WithLogger(ctx, inspLogger), p)
+					if err != nil {
+						inspLogger.Error("inspect failed", "err", RedactString(err.Error()))
+					}
+					select {
+					case inspectDone <- inspectCompletion{id: reqID, result: res, err: err}:
+					case <-ctx.Done():
+					}
+				})
 			case MethodRun:
 				var p RunParams
 				if !initialized || runner == nil || activeID != "" || m.ID == 0 ||
@@ -382,8 +419,13 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 				})
 			case MethodCancel:
 				var p CancelParams
-				if !initialized || m.ID != 0 || DecodePayload(m.Params, &p) != nil ||
-					!ValidJobID(p.JobID) || p.JobID != activeID {
+				if !initialized || m.ID != 0 || DecodePayload(m.Params, &p) != nil || !ValidJobID(p.JobID) {
+					return ErrProtocol
+				}
+				if activeID == "" {
+					continue // ignore post-completion cancel race
+				}
+				if p.JobID != activeID {
 					return ErrProtocol
 				}
 				activeCancel()
@@ -397,4 +439,26 @@ func ServeLive(ctx context.Context, input io.ReadCloser, output io.Writer, ident
 			}
 		}
 	}
+}
+
+func callLiveOpen(ctx context.Context, live LiveUI, p UIOpenParams, s *UISession, logger *slog.Logger) (tree UITree, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if logger != nil {
+				logger.Error("live UI open panicked", "panic", RedactString(fmt.Sprint(r)))
+			}
+			err = errors.New("live UI open panicked")
+		}
+	}()
+	return live.Open(ctx, p, s)
+}
+
+func callLiveEvent(ctx context.Context, live LiveUI, ev UIEvent, s *UISession) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.Logger().Error("live UI event panicked", "node", ev.Node, "kind", ev.Kind, "panic", RedactString(fmt.Sprint(r)))
+			err = errors.New("live UI event panicked")
+		}
+	}()
+	return live.Event(ctx, ev, s)
 }

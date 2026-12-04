@@ -50,7 +50,7 @@ func TestRPCRejectsAmbiguousFrames(t *testing.T) {
 		"trailing":      `{"jsonrpc":"2.0","id":1,"result":{}} {}` + "\n",
 		"large":         strings.Repeat(" ", MaxMessageBytes+1) + "\n",
 		"utf8":          "\xff\n",
-		"deep":          `{"jsonrpc":"2.0","id":1,"result":` + strings.Repeat("[", 20) + "0" + strings.Repeat("]", 20) + "}\n",
+		"deep":          `{"jsonrpc":"2.0","id":1,"result":` + strings.Repeat("[", 90) + "0" + strings.Repeat("]", 90) + "}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := ReadMessage(bufio.NewReader(strings.NewReader(frame))); !errors.Is(err, ErrProtocol) {

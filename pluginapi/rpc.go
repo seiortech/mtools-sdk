@@ -150,7 +150,7 @@ func DecodePayload(data []byte, dst any) error {
 	if len(data) == 0 || len(data) >= MaxMessageBytes || !utf8.Valid(data) {
 		return ErrProtocol
 	}
-	if err := checkJSONShape(data, t.Elem()); err != nil {
+	if err := checkJSONShapeWithDepth(data, t.Elem(), maxRPCJSONDepth); err != nil {
 		return fmt.Errorf("%w: JSON shape", ErrProtocol)
 	}
 	d := json.NewDecoder(bytes.NewReader(data))
