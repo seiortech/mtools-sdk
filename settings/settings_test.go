@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -202,6 +204,53 @@ func TestJSONSettingsStoreConcurrentSave(t *testing.T) {
 	for g := 0; g < 8; g++ {
 		if got := reloaded.GetInt(fmt.Sprintf("k_%d", g)); got != 14 {
 			t.Fatalf("key k_%d = %d, want 14", g, got)
+		}
+	}
+}
+
+func TestJSONSettingsStorePermissionsAndTempDecoy(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "settings.json")
+	decoy := filepath.Join(dir, "settings.json.tmp")
+	const decoyContent = "decoy-untouched"
+	if err := os.WriteFile(decoy, []byte(decoyContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := NewJSONSettingsStore(p, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.Set("theme", "sage")
+	if err := store.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("settings.json perm = %o, want 0600", perm)
+		}
+	}
+
+	gotDecoy, err := os.ReadFile(decoy)
+	if err != nil {
+		t.Fatalf("ReadFile decoy: %v", err)
+	}
+	if string(gotDecoy) != decoyContent {
+		t.Fatalf("decoy file modified: got %q, want %q", string(gotDecoy), decoyContent)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".settings-") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
 		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 )
@@ -807,5 +808,120 @@ func TestDecodePropsStrictness(t *testing.T) {
 		},
 	}); !errors.Is(err, ErrUITree) {
 		t.Fatalf("expected ErrUITree for trailing JSON, got %v", err)
+	}
+
+	// Exact duplicate key inside nested prop JSON rejected.
+	if _, err := DecodeProps[UICanvasProps](UINode{
+		ID:   "c1",
+		Kind: UINodeCanvas,
+		Props: map[string]json.RawMessage{
+			"width":  json.RawMessage(`100`),
+			"height": json.RawMessage(`100`),
+			"ops":    json.RawMessage(`[{"kind":"rect","w":1,"w":2,"h":1}]`),
+		},
+	}); !errors.Is(err, ErrUITree) {
+		t.Fatalf("expected ErrUITree for duplicate key in nested prop JSON, got %v", err)
+	}
+}
+
+func TestDecodeTreeStrictnessExtra(t *testing.T) {
+	badTrees := []struct {
+		name string
+		raw  string
+	}{
+		{"top_level_null", `null`},
+		{"root_null", `{"rev":1,"root":null}`},
+		{"unknown_top_level", `{"rev":1,"extra":1,"root":{"id":"r","kind":"column"}}`},
+		{"unknown_node_field", `{"rev":1,"root":{"id":"r","kind":"column","extra":1}}`},
+		{"exact_dup_top_level", `{"rev":1,"rev":2,"root":{"id":"r","kind":"column"}}`},
+	}
+	for _, tc := range badTrees {
+		if _, err := DecodeTree([]byte(tc.raw)); !errors.Is(err, ErrUITree) {
+			t.Fatalf("%s: expected ErrUITree, got %v", tc.name, err)
+		}
+	}
+}
+
+func TestValidateUICanvasOpBounds(t *testing.T) {
+	nonFinites := []float64{math.Inf(1), math.Inf(-1), math.NaN()}
+	for _, nf := range nonFinites {
+		ops := []UICanvasOp{
+			{Kind: "rect", X: nf, W: 10, H: 10},
+			{Kind: "rect", Y: nf, W: 10, H: 10},
+			{Kind: "rect", W: nf, H: 10},
+			{Kind: "rect", W: 10, H: nf},
+			{Kind: "rect", W: 10, H: 10, Width: nf},
+			{Kind: "stroke_path", Points: []float64{0, 0, nf, 10}},
+		}
+		for i, op := range ops {
+			if err := validateUICanvasOp(op); !errors.Is(err, ErrUITree) {
+				t.Fatalf("nonFinite %v op[%d]: expected ErrUITree, got %v", nf, i, err)
+			}
+		}
+	}
+
+	tooManyPoints := make([]float64, 2050)
+	badOps := []struct {
+		name string
+		op   UICanvasOp
+	}{
+		{"neg_w", UICanvasOp{Kind: "rect", W: -1, H: 10}},
+		{"neg_h", UICanvasOp{Kind: "rect", W: 10, H: -1}},
+		{"neg_width", UICanvasOp{Kind: "rect", W: 10, H: 10, Width: -0.5}},
+		{"width_over_256", UICanvasOp{Kind: "rect", W: 10, H: 10, Width: 256.1}},
+		{"x_under_min", UICanvasOp{Kind: "rect", X: -65537, W: 10, H: 10}},
+		{"y_under_min", UICanvasOp{Kind: "rect", Y: -65537, W: 10, H: 10}},
+		{"points_under_min", UICanvasOp{Kind: "stroke_path", Points: []float64{-65537, 0, 10, 10}}},
+		{"points_over_max", UICanvasOp{Kind: "stroke_path", Points: []float64{0, 0, 65537, 10}}},
+		{"points_over_2048", UICanvasOp{Kind: "stroke_path", Points: tooManyPoints}},
+	}
+	for _, tc := range badOps {
+		if err := validateUICanvasOp(tc.op); !errors.Is(err, ErrUITree) {
+			t.Fatalf("%s: expected ErrUITree, got %v", tc.name, err)
+		}
+	}
+
+	// JSON DecodeTree with 1e40 (float32 overflow) on canvas op coords and slider bounds.
+	overflowTrees := []string{
+		`{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":100,"height":100,"ops":[{"kind":"rect","x":1e40,"w":10,"h":10}]}}}`,
+		`{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":100,"height":100,"ops":[{"kind":"rect","w":1e40,"h":10}]}}}`,
+		`{"rev":1,"root":{"id":"s","kind":"slider","props":{"min":0,"max":1e40,"value":0}}}`,
+	}
+	for i, raw := range overflowTrees {
+		if _, err := DecodeTree([]byte(raw)); !errors.Is(err, ErrUITree) {
+			t.Fatalf("overflowTrees[%d]: expected ErrUITree, got %v", i, err)
+		}
+	}
+}
+
+func TestUISliderPropsBounds(t *testing.T) {
+	toProps := func(v any) map[string]json.RawMessage {
+		raw, _ := json.Marshal(v)
+		var out map[string]json.RawMessage
+		_ = json.Unmarshal(raw, &out)
+		return out
+	}
+
+	badSliders := []struct {
+		name  string
+		props UISliderProps
+	}{
+		{"min_under_neg_1e9", UISliderProps{Min: -1e9 - 1, Max: 10, Value: 0}},
+		{"max_over_1e9", UISliderProps{Min: 0, Max: 1e9 + 1, Value: 0}},
+		{"value_over_1e9", UISliderProps{Min: 0, Max: 10, Value: 1e9 + 1}},
+		{"step_over_1e9", UISliderProps{Min: 0, Max: 10, Value: 5, Step: 1e9 + 1}},
+		{"value_scale_over_1e6", UISliderProps{Min: 0, Max: 10, Value: 5, ValueScale: 1e6 + 1}},
+		{"min_eq_max", UISliderProps{Min: 5, Max: 5, Value: 5}},
+		{"value_lt_min", UISliderProps{Min: 5, Max: 10, Value: 4}},
+		{"value_gt_max", UISliderProps{Min: 5, Max: 10, Value: 11}},
+		{"neg_step", UISliderProps{Min: 0, Max: 10, Value: 5, Step: -1}},
+		{"neg_value_scale", UISliderProps{Min: 0, Max: 10, Value: 5, ValueScale: -1}},
+		{"width_over_4096", UISliderProps{Min: 0, Max: 10, Value: 5, Width: 4097}},
+	}
+	for _, tc := range badSliders {
+		tr := UITree{Rev: 1, Root: UINode{ID: "s", Kind: UINodeSlider, Props: toProps(tc.props)}}
+		if err := tr.Validate(); !errors.Is(err, ErrUITree) {
+			t.Fatalf("%s: expected ErrUITree, got %v", tc.name, err)
+		}
 	}
 }

@@ -1,8 +1,10 @@
 package i18n
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -70,6 +72,10 @@ func TestNormalizeLangBoundariesAndSafety(t *testing.T) {
 		{"id\\bar", ""},
 		{"id\x00", ""},
 		{".hidden", ""},
+		{"sr@latin", Lang("sr")},
+		{"-en", ""},
+		{"_id", ""},
+		{"@ja", ""},
 	}
 	for _, tc := range cases {
 		if got := NormalizeLang(tc.raw); got != tc.want {
@@ -108,5 +114,61 @@ func TestLoadDirSkipsMalformedAndBoundsFiles(t *testing.T) {
 	}
 	if got := cat.T("fr", "hi"); got != "Bonjour" {
 		t.Fatalf("expected valid locale loaded despite malformed sibling, got %q", got)
+	}
+
+	// Missing directory returns nil.
+	if err := NewCatalog().LoadDir(filepath.Join(t.TempDir(), "does-not-exist")); err != nil {
+		t.Fatalf("LoadDir missing dir: expected nil, got %v", err)
+	}
+
+	// Non-regular dir.json subdirectory is skipped.
+	subDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(subDir, "dir.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "es.json"), []byte(`{"meta":{"code":"es","name":"Español"},"strings":{"hi":"Hola"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subCat := NewCatalog()
+	if err := subCat.LoadDir(subDir); err != nil {
+		t.Fatalf("LoadDir with dir.json subdirectory: %v", err)
+	}
+	if got := subCat.T("es", "hi"); got != "Hola" {
+		t.Fatalf("expected es loaded when dir.json skipped, got %q", got)
+	}
+
+	// maxLocaleDirFiles (64-file cap).
+	manyDir := t.TempDir()
+	for i := 0; i < maxLocaleDirFiles+6; i++ {
+		code := fmt.Sprintf("l%02d", i)
+		body := fmt.Sprintf(`{"meta":{"code":%q},"strings":{"k":"v"}}`, code)
+		if err := os.WriteFile(filepath.Join(manyDir, code+".json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manyCat := NewCatalog()
+	if err := manyCat.LoadDir(manyDir); err != nil {
+		t.Fatalf("LoadDir many files: %v", err)
+	}
+	if got := len(manyCat.Available()); got != maxLocaleDirFiles {
+		t.Fatalf("expected %d loaded locales (cap), got %d", maxLocaleDirFiles, got)
+	}
+
+	// maxLocaleDirTotalBytes (2 MiB aggregate cap).
+	bigDir := t.TempDir()
+	chunk := strings.Repeat("x", (maxLocaleDirTotalBytes/3)+1024)
+	for i := 0; i < 4; i++ {
+		code := fmt.Sprintf("b%d", i)
+		body := fmt.Sprintf(`{"meta":{"code":%q},"strings":{"k":%q}}`, code, chunk)
+		if err := os.WriteFile(filepath.Join(bigDir, code+".json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bigCat := NewCatalog()
+	if err := bigCat.LoadDir(bigDir); err != nil {
+		t.Fatalf("LoadDir big files: %v", err)
+	}
+	if got := len(bigCat.Available()); got >= 4 || got == 0 {
+		t.Fatalf("expected aggregate byte cap to stop before 4 files, got %d", got)
 	}
 }

@@ -2,9 +2,12 @@ package job
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -154,4 +157,43 @@ func TestHistoryStoreLoadGuardsAndAtomicSave(t *testing.T) {
 			t.Fatalf("expected error when parent directory cannot be created")
 		}
 	})
+}
+
+func TestHistoryStorePermissionsAndConcurrency(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := filepath.Join(tmpDir, "history.json")
+	store := NewHistoryStoreWithLimit[testHistoryItem](p, 50)
+	if err := store.Add(testHistoryItem{ID: "init", Title: "Init"}); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("Stat: %v", err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("history.json perm = %o, want 0600", perm)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 15; i++ {
+				itemID := fmt.Sprintf("g%d-%d", id, i)
+				_ = store.Add(testHistoryItem{ID: itemID, Title: itemID})
+				_ = store.All()
+				_ = store.Count()
+				if i%3 == 0 {
+					_ = store.Delete(itemID)
+				}
+				if i%10 == 9 && id == 0 {
+					_ = store.ClearAll()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
 }

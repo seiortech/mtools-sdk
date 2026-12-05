@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"strings"
@@ -229,5 +230,63 @@ func TestWriteMessageEnvelopeAndReadMessageSplit(t *testing.T) {
 	}
 	if got.ID != want.ID || got.Method != want.Method || !bytes.Equal(got.Params, want.Params) {
 		t.Fatalf("roundtrip mismatch: got %+v, want %+v", got, want)
+	}
+}
+
+func TestInspectResultValidateTable(t *testing.T) {
+	tooManyFields := make(map[string]InspectFieldUpdate, 65)
+	for i := 0; i < 65; i++ {
+		tooManyFields[fmt.Sprintf("f_%d", i)] = InspectFieldUpdate{}
+	}
+	tooManyMeta := make(map[string]string, 65)
+	for i := 0; i < 65; i++ {
+		tooManyMeta[fmt.Sprintf("m_%d", i)] = "v"
+	}
+	tooManyHelpers := make(map[string]HelperStatus, 17)
+	for i := 0; i < 17; i++ {
+		tooManyHelpers[fmt.Sprintf("h_%d", i)] = HelperStatus{}
+	}
+	tooManyPreviewMeta := make([]string, 257)
+	for i := range tooManyPreviewMeta {
+		tooManyPreviewMeta[i] = "m"
+	}
+	tooManyOptions := make([]SurfaceOption, 513)
+	for i := range tooManyOptions {
+		tooManyOptions[i] = SurfaceOption{Label: "L", Value: fmt.Sprintf("v%d", i)}
+	}
+
+	cases := []struct {
+		name string
+		res  InspectResult
+	}{
+		{"preview_title_ctrl", InspectResult{Preview: &InspectPreview{Title: "bad\x00title"}}},
+		{"preview_title_oversize", InspectResult{Preview: &InspectPreview{Title: strings.Repeat("a", 513)}}},
+		{"preview_subtitle_ctrl", InspectResult{Preview: &InspectPreview{Subtitle: "bad\x07sub"}}},
+		{"preview_subtitle_oversize", InspectResult{Preview: &InspectPreview{Subtitle: strings.Repeat("a", 513)}}},
+		{"preview_meta_ctrl", InspectResult{Preview: &InspectPreview{Meta: []string{"bad\x01meta"}}}},
+		{"preview_meta_oversize", InspectResult{Preview: &InspectPreview{Meta: []string{strings.Repeat("a", 513)}}}},
+		{"preview_meta_too_many", InspectResult{Preview: &InspectPreview{Meta: tooManyPreviewMeta}}},
+		{"preview_thumb_http", InspectResult{Preview: &InspectPreview{ThumbnailURL: "http://example.com/a.png"}}},
+		{"preview_thumb_loopback", InspectResult{Preview: &InspectPreview{ThumbnailURL: "https://127.0.0.1/a.png"}}},
+		{"preview_thumb_userinfo", InspectResult{Preview: &InspectPreview{ThumbnailURL: "https://user:pass@example.com/a.png"}}},
+		{"fields_too_many", InspectResult{Fields: tooManyFields}},
+		{"fields_options_too_many", InspectResult{Fields: map[string]InspectFieldUpdate{"f": {Options: tooManyOptions}}}},
+		{"fields_empty_option_value", InspectResult{Fields: map[string]InspectFieldUpdate{"f": {Options: []SurfaceOption{{Label: "L", Value: ""}}}}}},
+		{"fields_value_ctrl", InspectResult{Fields: map[string]InspectFieldUpdate{"f": {Value: "v\x00"}}}},
+		{"fields_info_ctrl", InspectResult{Fields: map[string]InspectFieldUpdate{"f": {Info: "i\x00"}}}},
+		{"metadata_too_many", InspectResult{Metadata: tooManyMeta}},
+		{"metadata_value_oversize", InspectResult{Metadata: map[string]string{"k": strings.Repeat("x", 2049)}}},
+		{"metadata_value_ctrl", InspectResult{Metadata: map[string]string{"k": "v\x00"}}},
+		{"helpers_too_many", InspectResult{HelperStatus: tooManyHelpers}},
+		{"helpers_path_ctrl", InspectResult{HelperStatus: map[string]HelperStatus{"h": {Path: "/usr/bin/a\x00"}}}},
+		{"helpers_version_ctrl", InspectResult{HelperStatus: map[string]HelperStatus{"h": {Version: "1.0\x00"}}}},
+		{"helpers_message_ctrl", InspectResult{HelperStatus: map[string]HelperStatus{"h": {Message: "msg\x00"}}}},
+		{"logs_too_many", InspectResult{Logs: make([]string, 513)}},
+		{"error_ctrl", InspectResult{Error: "err\x00"}},
+	}
+	for _, tc := range cases {
+		if err := tc.res.Validate(); !errors.Is(err, ErrProtocol) {
+			t.Fatalf("%s: expected ErrProtocol, got %v", tc.name, err)
+		}
 	}
 }

@@ -370,3 +370,123 @@ func TestServeLiveCloserAndNonFatalEvent(t *testing.T) {
 		t.Fatalf("expected Close() called once, got %d", live.closeCalls)
 	}
 }
+
+type panicOpenCloseLive struct {
+	panicOpen  bool
+	panicClose bool
+}
+
+func (p *panicOpenCloseLive) Open(_ context.Context, _ UIOpenParams, _ *UISession) (UITree, error) {
+	if p.panicOpen {
+		panic("boom in open")
+	}
+	return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
+}
+
+func (p *panicOpenCloseLive) Event(_ context.Context, _ UIEvent, _ *UISession) error {
+	return nil
+}
+
+func (p *panicOpenCloseLive) Close(_ context.Context) error {
+	if p.panicClose {
+		panic("boom in close")
+	}
+	return nil
+}
+
+type panicRunRunner struct{}
+
+func (panicRunRunner) Run(_ context.Context, _ RunParams, _ func(Progress) error) (RunResult, error) {
+	panic("boom in run")
+}
+
+func TestServeLivePanicRecovery(t *testing.T) {
+	t.Run("Open and Run panics return -32000", func(t *testing.T) {
+		host, child := net.Pipe()
+		defer host.Close()
+		host.SetDeadline(time.Now().Add(5 * time.Second))
+
+		id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
+		live := &panicOpenCloseLive{panicOpen: true}
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeLive(t.Context(), child, child, id, panicRunRunner{}, live)
+		}()
+
+		send := func(m Message) {
+			t.Helper()
+			if err := WriteMessage(host, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reader := bufio.NewReader(host)
+
+		initRaw, _ := json.Marshal(id)
+		send(Message{JSONRPC: "2.0", ID: 1, Method: MethodInitialize, Params: initRaw})
+		if r, err := ReadMessage(reader); err != nil || r.Error != nil {
+			t.Fatalf("init failed: %+v err=%v", r, err)
+		}
+
+		openRaw, _ := json.Marshal(UIOpenParams{Tool: "live", Viewport: UIViewport{Width: 800, Height: 600}})
+		send(Message{JSONRPC: "2.0", ID: 2, Method: MethodUIOpen, Params: openRaw})
+		rOpen, err := ReadMessage(reader)
+		if err != nil {
+			t.Fatalf("read open reply: %v", err)
+		}
+		if rOpen.Error == nil || rOpen.Error.Code != -32000 {
+			t.Fatalf("expected -32000 for panicked Open, got %+v", rOpen.Error)
+		}
+
+		runRaw, _ := json.Marshal(RunParams{JobID: "j1", Tool: "live", Action: "a", Inputs: map[string][]string{}, Settings: map[string]string{}})
+		send(Message{JSONRPC: "2.0", ID: 3, Method: MethodRun, Params: runRaw})
+		rRun, err := ReadMessage(reader)
+		if err != nil {
+			t.Fatalf("read run reply: %v", err)
+		}
+		if rRun.Error == nil || rRun.Error.Code != -32000 {
+			t.Fatalf("expected -32000 for panicked Run, got %+v", rRun.Error)
+		}
+
+		_ = host.Close()
+		<-done
+	})
+
+	t.Run("Close panic recovered cleanly on ui.close", func(t *testing.T) {
+		host, child := net.Pipe()
+		defer host.Close()
+		host.SetDeadline(time.Now().Add(5 * time.Second))
+
+		id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
+		live := &panicOpenCloseLive{panicClose: true}
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeLive(t.Context(), child, child, id, nil, live)
+		}()
+
+		send := func(m Message) {
+			t.Helper()
+			if err := WriteMessage(host, m); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reader := bufio.NewReader(host)
+
+		initRaw, _ := json.Marshal(id)
+		send(Message{JSONRPC: "2.0", ID: 1, Method: MethodInitialize, Params: initRaw})
+		if _, err := ReadMessage(reader); err != nil {
+			t.Fatal(err)
+		}
+
+		openRaw, _ := json.Marshal(UIOpenParams{Tool: "live", Viewport: UIViewport{Width: 800, Height: 600}})
+		send(Message{JSONRPC: "2.0", ID: 2, Method: MethodUIOpen, Params: openRaw})
+		if r, err := ReadMessage(reader); err != nil || r.Error != nil {
+			t.Fatalf("ui.open failed: %+v err=%v", r, err)
+		}
+
+		closeRaw, _ := json.Marshal(UICloseParams{Tool: "live"})
+		send(Message{JSONRPC: "2.0", Method: MethodUIClose, Params: closeRaw})
+		if err := <-done; err != nil {
+			t.Fatalf("expected clean exit on panicked Close during ui.close, got %v", err)
+		}
+	})
+}

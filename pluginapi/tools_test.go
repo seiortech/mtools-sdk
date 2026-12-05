@@ -222,3 +222,63 @@ func TestSharedToolPathSubdirs(t *testing.T) {
 		t.Fatalf("expected empty path for traversal subdir, got %q", bad)
 	}
 }
+
+func TestSharedToolsPathsAndSubdirsExtra(t *testing.T) {
+	root := t.TempDir()
+	sharedDir := filepath.Join(root, "tools")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := NewSharedTools(map[string]string{SettingSharedToolsDir: sharedDir})
+
+	// Alternate Data Streams (ADS) rejected in SharedToolPath and sanitizeRelativeSubdir.
+	if got := p.SharedToolPath("tool.exe:stream", false); got != "" {
+		t.Fatalf("expected empty path for ADS filename, got %q", got)
+	}
+	if _, ok := sanitizeRelativeSubdir("tool.exe:stream"); ok {
+		t.Fatal("expected ADS subdir to be rejected")
+	}
+
+	// Windows reserved device names with extensions and bare names rejected.
+	for _, name := range []string{"NUL.txt", "COM1.exe", "LPT1"} {
+		if got := p.SharedToolPath(name, false); got != "" {
+			t.Fatalf("expected empty path for Windows reserved name %q, got %q", name, got)
+		}
+	}
+
+	// Drive-rooted and UNC subdirs rejected.
+	for _, sub := range []string{`C:\foo`, `\\server\share`} {
+		if _, ok := sanitizeRelativeSubdir(sub); ok {
+			t.Fatalf("expected subdir %q to be rejected", sub)
+		}
+		if got := p.SharedToolPath("model.bin", false, sub); got != "" {
+			t.Fatalf("expected empty path for subdir %q, got %q", sub, got)
+		}
+	}
+
+	// Non-regular file (symlink to directory) rejected when Resolve checks it.
+	if runtime.GOOS != "windows" {
+		targetDir := filepath.Join(root, "realdir")
+		if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(sharedDir, "linked.bin")
+		if err := os.Symlink(targetDir, linkPath); err != nil {
+			t.Fatal(err)
+		}
+		if got, ok := p.Resolve("", SharedToolSpec{FileName: "linked.bin"}); ok {
+			t.Fatalf("expected symlink to directory to be rejected, got %q", got)
+		}
+	}
+
+	// Resolve with SharedToolSpec.Subdirs finds file in <sharedDir>/models/<file> and ignores traversal subdir.
+	modelFile := filepath.Join(sharedDir, "models", "u2net.onnx")
+	writeDummyFile(t, modelFile)
+	got, ok := p.Resolve("", SharedToolSpec{
+		FileName: "u2net.onnx",
+		Subdirs:  []string{"../escape", "models"},
+	})
+	if !ok || got != modelFile {
+		t.Fatalf("Resolve with Subdirs = (%q, %v), want (%q, true)", got, ok, modelFile)
+	}
+}

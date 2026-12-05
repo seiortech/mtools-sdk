@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -218,6 +219,26 @@ func TestRunPackDeterministicMultiExecSurfacesAndTraversal(t *testing.T) {
 	}
 	if err := runVerify([]string{"-bundle", outZip}); err != nil {
 		t.Fatalf("verify multi: %v", err)
+	}
+
+	outZip2 := filepath.Join(tmp, "multi-2.zip")
+	if err := runPack([]string{
+		"-manifest", manifestPath,
+		"-key", keyPriv,
+		"-out", outZip2,
+	}); err != nil {
+		t.Fatalf("pack multi second run: %v", err)
+	}
+	zip1, err := os.ReadFile(outZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zip2, err := os.ReadFile(outZip2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(zip1, zip2) {
+		t.Fatalf("expected byte-for-byte identical ZIP output across two runPack invocations")
 	}
 
 	// Explicit missing -surfaces must fail.
