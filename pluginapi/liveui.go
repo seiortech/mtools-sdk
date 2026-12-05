@@ -273,6 +273,10 @@ type UITextInputProps struct {
 	Width       int    `json:"width,omitempty"`
 	Disabled    bool   `json:"disabled,omitempty"`
 	Grow        bool   `json:"grow,omitempty"`
+	Multiline   bool   `json:"multiline,omitempty"`
+	Lines       int    `json:"lines,omitempty"`
+	MaxLines    int    `json:"max_lines,omitempty"`
+	Password    bool   `json:"password,omitempty"`
 }
 
 type UIImageProps struct {
@@ -655,7 +659,7 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, nodeKinds m
 			*bindRefs = append(*bindRefs, uiBindRef{source: n.ID, target: p.BindVideoTime})
 		}
 		switch p.Variant {
-		case "", "title", "heading", "body", "muted", "accent", "danger", "success", "on_field":
+		case "", "title", "heading", "body", "muted", "accent", "warning", "danger", "success", "on_field":
 		default:
 			return ErrUITree
 		}
@@ -679,7 +683,10 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, nodeKinds m
 		p, err := DecodeProps[UITextInputProps](n)
 		if err != nil || !utf8.ValidString(p.Value) || len(p.Value) > MaxUITextBytes ||
 			bytes.IndexByte([]byte(p.Value), 0) >= 0 || !textOK(p.Placeholder, 256, false) ||
-			p.Width < 0 || p.Width > 4096 {
+			p.Width < 0 || p.Width > 4096 ||
+			(p.Password && p.Multiline) ||
+			p.Lines < 0 || p.Lines > 12 || p.MaxLines < 0 || p.MaxLines > 24 ||
+			(p.MaxLines > 0 && p.Lines > 0 && p.MaxLines < p.Lines) {
 			return ErrUITree
 		}
 	case UINodeImage:
@@ -1191,7 +1198,7 @@ func validCanvasHexColor(s string) bool {
 
 func validBorderToken(tok string) bool {
 	switch tok {
-	case "", "ink", "quiet", "accent", "danger", "success":
+	case "", "ink", "quiet", "accent", "warning", "danger", "success":
 		return true
 	default:
 		return false

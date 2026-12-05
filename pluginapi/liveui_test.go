@@ -925,3 +925,31 @@ func TestUISliderPropsBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestUITextInputMultilineAndPassword(t *testing.T) {
+	valid := []string{
+		`{"rev":1,"root":{"id":"r","kind":"column","props":{"border_token":"warning","border_size":2},"children":[{"id":"p","kind":"text_input","props":{"multiline":true,"lines":3,"max_lines":6,"placeholder":"Describe edit"}},{"id":"k","kind":"text_input","props":{"password":true,"placeholder":"API key"}},{"id":"w","kind":"text","props":{"text":"Caution","variant":"warning"}}]}}`,
+		`{"rev":1,"root":{"id":"p","kind":"text_input","props":{"multiline":true,"lines":2}}}`,
+	}
+	for i, raw := range valid {
+		if _, err := DecodeTree([]byte(raw)); err != nil {
+			t.Fatalf("valid[%d]: expected valid tree, got %v", i, err)
+		}
+	}
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"password_and_multiline", `{"rev":1,"root":{"id":"p","kind":"text_input","props":{"password":true,"multiline":true}}}`},
+		{"lines_negative", `{"rev":1,"root":{"id":"p","kind":"text_input","props":{"multiline":true,"lines":-1}}}`},
+		{"lines_over_12", `{"rev":1,"root":{"id":"p","kind":"text_input","props":{"multiline":true,"lines":13}}}`},
+		{"max_lines_over_24", `{"rev":1,"root":{"id":"p","kind":"text_input","props":{"multiline":true,"max_lines":25}}}`},
+		{"max_lines_lt_lines", `{"rev":1,"root":{"id":"p","kind":"text_input","props":{"multiline":true,"lines":6,"max_lines":4}}}`},
+	}
+	for _, tc := range invalid {
+		if _, err := DecodeTree([]byte(tc.raw)); !errors.Is(err, ErrUITree) {
+			t.Fatalf("%s: expected ErrUITree, got %v", tc.name, err)
+		}
+	}
+}
