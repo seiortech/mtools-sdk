@@ -289,3 +289,104 @@ func TestRunPackDeterministicMultiExecSurfacesAndTraversal(t *testing.T) {
 		t.Fatalf("expected error for reserved metadata path in manifest.Files")
 	}
 }
+
+func TestRunPackIconAutoAndExplicit(t *testing.T) {
+	tmp := t.TempDir()
+	if err := runKeygen([]string{"-out", tmp}); err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	keyPriv := filepath.Join(tmp, "key.priv")
+
+	pluginDir := filepath.Join(tmp, "plugin")
+	if err := os.MkdirAll(filepath.Join(pluginDir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "bin", "tool"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	autoIcon := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><circle cx="128" cy="128" r="40"/></svg>`)
+	if err := os.WriteFile(filepath.Join(pluginDir, pluginapi.IconFile), autoIcon, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	m := pluginapi.Manifest{
+		Schema:       1,
+		ID:           "com.example.icon",
+		Name:         "Icon Plugin",
+		Version:      "1.0.0",
+		Platform:     runtime.GOOS + "-" + runtime.GOARCH,
+		Publisher:    pluginapi.Publisher{Name: "Tester"},
+		Capabilities: []pluginapi.Capability{pluginapi.Process},
+		Entry:        pluginapi.Entry{Kind: "sidecar", Path: "bin/tool", Protocol: pluginapi.Protocol},
+		Tools:        []pluginapi.Tool{{ID: "icon", Name: "Icon", Category: "Examples"}},
+		Files: map[string]pluginapi.FileInfo{
+			"bin/tool": {Executable: true},
+		},
+	}
+	mBytes, _ := json.Marshal(m)
+	manifestPath := filepath.Join(pluginDir, "manifest.json")
+	if err := os.WriteFile(manifestPath, mBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	autoZip := filepath.Join(tmp, "auto.zip")
+	if err := runPack([]string{"-manifest", manifestPath, "-key", keyPriv, "-out", autoZip}); err != nil {
+		t.Fatalf("pack auto icon: %v", err)
+	}
+	if err := runVerify([]string{"-bundle", autoZip}); err != nil {
+		t.Fatalf("verify auto icon: %v", err)
+	}
+
+	zr, err := zip.OpenReader(autoZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var foundIcon bool
+	for _, f := range zr.File {
+		if f.Name == pluginapi.IconFile {
+			foundIcon = true
+			if f.Mode().Perm() != 0644 {
+				t.Fatalf("icon mode = %o, want 0644", f.Mode().Perm())
+			}
+		}
+	}
+	_ = zr.Close()
+	if !foundIcon {
+		t.Fatalf("expected %s in bundle", pluginapi.IconFile)
+	}
+
+	// Explicit -icon override
+	customIconPath := filepath.Join(tmp, "custom.svg")
+	if err := os.WriteFile(customIconPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64"/></svg>`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	overrideZip := filepath.Join(tmp, "override.zip")
+	if err := runPack([]string{"-manifest", manifestPath, "-key", keyPriv, "-icon", customIconPath, "-out", overrideZip}); err != nil {
+		t.Fatalf("pack explicit icon: %v", err)
+	}
+	if err := runVerify([]string{"-bundle", overrideZip}); err != nil {
+		t.Fatalf("verify explicit icon: %v", err)
+	}
+
+	// Missing explicit -icon must fail
+	if err := runPack([]string{
+		"-manifest", manifestPath,
+		"-key", keyPriv,
+		"-icon", filepath.Join(tmp, "missing.svg"),
+		"-out", filepath.Join(tmp, "missing-icon.zip"),
+	}); err == nil {
+		t.Fatalf("expected error for missing explicit -icon")
+	}
+
+	// Invalid icon.svg must fail
+	if err := os.WriteFile(filepath.Join(pluginDir, pluginapi.IconFile), []byte(`<svg><script>alert(1)</script></svg>`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := runPack([]string{
+		"-manifest", manifestPath,
+		"-key", keyPriv,
+		"-out", filepath.Join(tmp, "invalid-icon.zip"),
+	}); err == nil {
+		t.Fatalf("expected error for invalid icon.svg")
+	}
+}

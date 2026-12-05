@@ -99,15 +99,20 @@ func runPack(args []string) error {
 	manifestPath := fs.String("manifest", "manifest.json", "Path to manifest.json")
 	keyPath := fs.String("key", "key.priv", "Path to private key file")
 	surfacesPath := fs.String("surfaces", "surfaces.json", "Path to surfaces.json (optional)")
+	iconPath := fs.String("icon", "", "Path to optional icon.svg (auto-detected next to manifest.json if omitted)")
 	binPath := fs.String("bin", "", "Path to entry executable binary (optional override)")
 	platform := fs.String("platform", "", "Target platform, e.g. darwin-arm64 (defaults to manifest or host)")
 	outFile := fs.String("out", "", "Output zip file path (required)")
 	_ = fs.Parse(args)
 
 	surfacesExplicit := false
+	iconExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "surfaces" {
+		switch f.Name {
+		case "surfaces":
 			surfacesExplicit = true
+		case "icon":
+			iconExplicit = true
 		}
 	})
 
@@ -188,7 +193,7 @@ func runPack(args []string) error {
 		if err := validPayloadPath(relPath); err != nil {
 			return err
 		}
-		if relPath == pluginapi.SurfaceFile || (*binPath != "" && relPath == m.Entry.Path) {
+		if relPath == pluginapi.SurfaceFile || (iconExplicit && relPath == pluginapi.IconFile) || (*binPath != "" && relPath == m.Entry.Path) {
 			continue
 		}
 		fullPath := filepath.Join(baseDir, filepath.FromSlash(relPath))
@@ -226,6 +231,52 @@ func runPack(args []string) error {
 			}
 			payloads[relPath] = data
 		}
+	}
+
+	// Check optional icon.svg
+	if !iconExplicit {
+		if existingIcon, ok := payloads[pluginapi.IconFile]; ok {
+			if err := pluginapi.ValidateIconSVG(existingIcon); err != nil {
+				return fmt.Errorf("invalid %s: %w", pluginapi.IconFile, err)
+			}
+			if info := m.Files[pluginapi.IconFile]; info.Executable {
+				return fmt.Errorf("%s must not be executable", pluginapi.IconFile)
+			}
+		} else {
+			defaultIcon := filepath.Join(baseDir, pluginapi.IconFile)
+			iData, err := os.ReadFile(defaultIcon)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("read icon %s: %w", defaultIcon, err)
+				}
+			} else {
+				if err := pluginapi.ValidateIconSVG(iData); err != nil {
+					return fmt.Errorf("invalid %s: %w", defaultIcon, err)
+				}
+				sum := sha256.Sum256(iData)
+				m.Files[pluginapi.IconFile] = pluginapi.FileInfo{
+					SHA256:     hex.EncodeToString(sum[:]),
+					Size:       int64(len(iData)),
+					Executable: false,
+				}
+				payloads[pluginapi.IconFile] = iData
+			}
+		}
+	} else {
+		iData, err := os.ReadFile(*iconPath)
+		if err != nil {
+			return fmt.Errorf("read icon %s: %w", *iconPath, err)
+		}
+		if err := pluginapi.ValidateIconSVG(iData); err != nil {
+			return fmt.Errorf("invalid %s: %w", *iconPath, err)
+		}
+		sum := sha256.Sum256(iData)
+		m.Files[pluginapi.IconFile] = pluginapi.FileInfo{
+			SHA256:     hex.EncodeToString(sum[:]),
+			Size:       int64(len(iData)),
+			Executable: false,
+		}
+		payloads[pluginapi.IconFile] = iData
 	}
 
 	// Check optional surfaces.json
