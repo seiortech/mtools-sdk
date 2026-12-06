@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/egoist/mygo v0.11.1
-	github.com/seiortech/mtools-sdk v0.2.14
+	github.com/seiortech/mtools-sdk v0.2.15
 )
 
 require (
