@@ -28,6 +28,7 @@ const (
 	MaxUIAssetBytes      = 32 << 20
 	MaxUIVideoAssetBytes = 256 << 20
 	MaxUICanvasOps       = 4096
+	MaxUIWebViews        = 2
 )
 
 const (
@@ -54,6 +55,7 @@ const (
 	UINodeSlider     = "slider"
 	UINodeDialog     = "dialog"
 	UINodeIcon       = "icon"
+	UINodeWebView    = "webview"
 )
 
 const (
@@ -319,6 +321,16 @@ type UIVideoProps struct {
 	ClampEnd   float64  `json:"clamp_end,omitempty"`   // optional playback upper bound in seconds (active when ClampEnd > ClampStart)
 	Poster     string   `json:"poster,omitempty"`      // optional "asset:<name>"
 	Surface    string   `json:"surface,omitempty"`     // "", "stage", "ground", "paper"
+}
+
+// UIWebViewProps configures a strictly untrusted web media preview node.
+type UIWebViewProps struct {
+	Src        string `json:"src"`                  // strict "https://..." or loopback "http://127.0.0.1:<port>/<path>"
+	Width      int    `json:"width,omitempty"`      // 0..4096
+	Height     int    `json:"height,omitempty"`     // 0..4096
+	Fill       bool   `json:"fill,omitempty"`
+	Borderless bool   `json:"borderless,omitempty"`
+	Surface    string `json:"surface,omitempty"` // "", "stage", "ground", "paper"
 }
 
 type UISplitProps struct {
@@ -619,7 +631,8 @@ func (t UITree) Validate() error {
 	var bindRefs []uiBindRef
 	count := 0
 	canvasOps := 0
-	if err := validateUINode(t.Root, 1, &count, &canvasOps, nodeKinds, &bindRefs); err != nil {
+	webViews := 0
+	if err := validateUINode(t.Root, 1, &count, &canvasOps, &webViews, nodeKinds, &bindRefs); err != nil {
 		return err
 	}
 	for _, ref := range bindRefs {
@@ -633,7 +646,7 @@ func (t UITree) Validate() error {
 	return nil
 }
 
-func validateUINode(n UINode, depth int, count *int, canvasOps *int, nodeKinds map[string]string, bindRefs *[]uiBindRef) error {
+func validateUINode(n UINode, depth int, count *int, canvasOps *int, webViews *int, nodeKinds map[string]string, bindRefs *[]uiBindRef) error {
 	if depth > MaxUIDepth {
 		return ErrUITree
 	}
@@ -748,6 +761,24 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, nodeKinds m
 		switch p.Surface {
 		case "", "stage", "ground", "paper":
 		default:
+			return ErrUITree
+		}
+	case UINodeWebView:
+		if len(n.Children) != 0 {
+			return ErrUITree
+		}
+		p, err := DecodeProps[UIWebViewProps](n)
+		if err != nil || !ValidUIWebViewSrc(p.Src) ||
+			p.Width < 0 || p.Width > 4096 || p.Height < 0 || p.Height > 4096 {
+			return ErrUITree
+		}
+		switch p.Surface {
+		case "", "stage", "ground", "paper":
+		default:
+			return ErrUITree
+		}
+		*webViews++
+		if *webViews > MaxUIWebViews {
 			return ErrUITree
 		}
 	case UINodeSplit:
@@ -975,7 +1006,7 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, nodeKinds m
 	}
 
 	for _, child := range n.Children {
-		if err := validateUINode(child, depth+1, count, canvasOps, nodeKinds, bindRefs); err != nil {
+		if err := validateUINode(child, depth+1, count, canvasOps, webViews, nodeKinds, bindRefs); err != nil {
 			return err
 		}
 	}
@@ -1293,6 +1324,21 @@ func ValidUIVideoSrc(src string) bool {
 	}
 	p, ok := strings.CutPrefix(src, "file:")
 	return ok && textOK(p, 1024, true) && filepath.IsAbs(p) && filepath.Clean(p) == p
+}
+
+// ValidUIWebViewSrc validates a strict "https://..." or loopback "http://127.0.0.1:<port>/<path>" URL for untrusted live UI webview nodes.
+func ValidUIWebViewSrc(src string) bool {
+	if !textOK(src, 1024, true) || strings.ContainsRune(src, '\\') {
+		return false
+	}
+	if ValidLoopbackVideoURL(src) {
+		return true
+	}
+	u, err := url.Parse(src)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }
 
 func finiteNonNeg32(v float32) bool {

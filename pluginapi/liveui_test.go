@@ -1006,3 +1006,35 @@ func TestUIFileDropPropsAndEventValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateUITreeWebView(t *testing.T) {
+	valid := []string{
+		`{"rev":1,"root":{"id":"root","kind":"column","children":[{"id":"wv","kind":"webview","props":{"src":"http://127.0.0.1:54321/e/tok/1/embed.html","fill":true,"borderless":true,"surface":"stage"}}]}}`,
+		`{"rev":1,"root":{"id":"root","kind":"column","children":[{"id":"wv","kind":"webview","props":{"src":"https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ","width":640,"height":360,"surface":"paper"}}]}}`,
+	}
+	for i, raw := range valid {
+		if _, err := DecodeTree([]byte(raw)); err != nil {
+			t.Fatalf("valid[%d]: expected valid tree, got %v", i, err)
+		}
+	}
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"plain_http", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"src":"http://example.com/embed"}}}`},
+		{"file_scheme", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"src":"file:///etc/passwd"}}}`},
+		{"js_scheme", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"src":"javascript:alert(1)"}}}`},
+		{"data_scheme", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"src":"data:text/html,hi"}}}`},
+		{"missing_src", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"fill":true}}}`},
+		{"with_children", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"src":"https://example.com"},"children":[{"id":"c","kind":"text","props":{"text":"x"}}]}}`},
+		{"unknown_prop", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"src":"https://example.com","extra":1}}}`},
+		{"bad_surface", `{"rev":1,"root":{"id":"wv","kind":"webview","props":{"src":"https://example.com","surface":"ink"}}}`},
+		{"exceeds_max_webviews", `{"rev":1,"root":{"id":"root","kind":"column","children":[{"id":"w1","kind":"webview","props":{"src":"https://example.com/1"}},{"id":"w2","kind":"webview","props":{"src":"https://example.com/2"}},{"id":"w3","kind":"webview","props":{"src":"https://example.com/3"}}]}}`},
+	}
+	for _, tc := range invalid {
+		if _, err := DecodeTree([]byte(tc.raw)); !errors.Is(err, ErrUITree) {
+			t.Fatalf("%s: expected ErrUITree, got %v", tc.name, err)
+		}
+	}
+}
