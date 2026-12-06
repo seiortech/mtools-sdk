@@ -512,11 +512,22 @@ func TestValidateLiveUITreeCanvasFitAndClamp(t *testing.T) {
 		{"bad_canvas_bind_inverted", `{"rev":1,"root":{"id":"c","kind":"canvas","props":{"width":200,"height":50,"bind_min":30,"bind_max":10}}}`},
 		{"bad_video_clamp_neg", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"asset:a.mp4","clamp_start":-2}}}`},
 		{"bad_video_clamp_inverted", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"asset:a.mp4","clamp_start":50,"clamp_end":20}}}`},
+		{"bad_video_https", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"https://example.com/a.mp4"}}}`},
+		{"bad_video_localhost", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"http://localhost:8080/a.mp4"}}}`},
+		{"bad_video_lan", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"http://192.168.1.1:8080/a.mp4"}}}`},
+		{"bad_video_no_port", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"http://127.0.0.1/a.mp4"}}}`},
+		{"bad_video_port0", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"http://127.0.0.1:0/a.mp4"}}}`},
+		{"bad_video_userinfo", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"http://user@127.0.0.1:8080/a.mp4"}}}`},
+		{"bad_video_dotdot", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"http://127.0.0.1:8080/s/../a.mp4"}}}`},
+		{"bad_video_query", `{"rev":1,"root":{"id":"v","kind":"video","props":{"src":"http://127.0.0.1:8080/s/a.mp4?tok=1"}}}`},
 	}
 	for _, tc := range invalidCases {
 		if _, err := DecodeTree([]byte(tc.raw)); err == nil {
 			t.Fatalf("case %s: expected ErrUITree, got nil", tc.name)
 		}
+	}
+	if !ValidUIVideoSrc("http://127.0.0.1:54321/s/abc123/1/stream.mp4") {
+		t.Fatalf("expected valid loopback video URL to pass ValidUIVideoSrc")
 	}
 }
 

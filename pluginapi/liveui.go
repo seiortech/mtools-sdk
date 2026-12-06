@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/url"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -1254,13 +1257,42 @@ func ValidUIAssetRef(src string) bool {
 	return ValidBundlePath(name)
 }
 
-// ValidUIVideoSrc validates a "file:<path>" or "asset:<name>" reference for live UI video nodes.
+// ValidLoopbackVideoURL validates a strict "http://127.0.0.1:<port>/<path>" URL for live UI video streaming.
+func ValidLoopbackVideoURL(src string) bool {
+	if !textOK(src, 512, true) || !strings.HasPrefix(src, "http://127.0.0.1:") {
+		return false
+	}
+	if strings.ContainsRune(src, '\\') {
+		return false
+	}
+	u, err := url.Parse(src)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" || u.Hostname() != "127.0.0.1" || u.User != nil || u.Fragment != "" || u.RawQuery != "" {
+		return false
+	}
+	portStr := u.Port()
+	if portStr == "" {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return false
+	}
+	if len(u.Path) < 2 || !strings.HasPrefix(u.Path, "/") || strings.Contains(u.Path, "..") || path.Clean(u.Path) != u.Path {
+		return false
+	}
+	return true
+}
+
+// ValidUIVideoSrc validates an "asset:<name>", "file:<path>", or loopback "http://127.0.0.1:<port>/..." reference for live UI video nodes.
 func ValidUIVideoSrc(src string) bool {
-	if ValidUIAssetRef(src) {
+	if ValidUIAssetRef(src) || ValidLoopbackVideoURL(src) {
 		return true
 	}
-	path, ok := strings.CutPrefix(src, "file:")
-	return ok && textOK(path, 1024, true) && filepath.IsAbs(path) && filepath.Clean(path) == path
+	p, ok := strings.CutPrefix(src, "file:")
+	return ok && textOK(p, 1024, true) && filepath.IsAbs(p) && filepath.Clean(p) == p
 }
 
 func finiteNonNeg32(v float32) bool {
