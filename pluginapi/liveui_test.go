@@ -953,3 +953,45 @@ func TestUITextInputMultilineAndPassword(t *testing.T) {
 		}
 	}
 }
+
+func TestUIFileDropPropsAndEventValidation(t *testing.T) {
+	ev := UIEvent{Rev: 3, Node: "root", Kind: UIEventFileDrop, Value: "/tmp/a.mp4\n/tmp/b.mkv"}
+	if err := ev.Validate(); err != nil {
+		t.Fatalf("expected valid file_drop event, got %v", err)
+	}
+
+	valid := []string{
+		`{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"extensions":["mp4","mkv"],"multiple":true,"hint":"Drop media"}},"children":[{"id":"sc","kind":"scroll","props":{"file_drop":{"allow_dirs":true}}}]}}`,
+		`{"rev":1,"root":{"id":"emp","kind":"empty","props":{"title":"No media","file_drop":{"extensions":["mp4"],"multiple":false,"hint":"Drop video","disabled":false}}}}`,
+	}
+	for i, raw := range valid {
+		if _, err := DecodeTree([]byte(raw)); err != nil {
+			t.Fatalf("valid[%d]: expected valid tree, got %v", i, err)
+		}
+	}
+
+	tooManyExts := make([]string, 33)
+	for i := range tooManyExts {
+		tooManyExts[i] = `"mp4"`
+	}
+	longHint := strings.Repeat("a", 121)
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"ext_with_dot", `{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"extensions":[".mp4"]}}}}`},
+		{"ext_uppercase", `{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"extensions":["MP4"]}}}}`},
+		{"ext_spaces", `{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"extensions":["mp 4"]}}}}`},
+		{"too_many_exts", `{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"extensions":[` + strings.Join(tooManyExts, ",") + `]}}}}`},
+		{"hint_too_long", `{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"hint":"` + longHint + `"}}}}`},
+		{"hint_control_char", `{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"hint":"drop\nhere"}}}}`},
+		{"unknown_field", `{"rev":1,"root":{"id":"root","kind":"column","props":{"file_drop":{"unknown":true}}}}`},
+		{"empty_invalid_ext", `{"rev":1,"root":{"id":"emp","kind":"empty","props":{"title":"Empty","file_drop":{"extensions":[".png"]}}}}`},
+	}
+	for _, tc := range invalid {
+		if _, err := DecodeTree([]byte(tc.raw)); !errors.Is(err, ErrUITree) {
+			t.Fatalf("%s: expected ErrUITree, got %v", tc.name, err)
+		}
+	}
+}

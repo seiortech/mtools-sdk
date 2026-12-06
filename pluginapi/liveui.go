@@ -63,6 +63,7 @@ const (
 	UIEventResize      = "resize"
 	UIEventDragEnd     = "drag_end"
 	UIEventDrop        = "drop"
+	UIEventFileDrop    = "file_drop"
 	UIEventStroke      = "stroke"
 	UIEventView        = "viewport"
 	UIEventScroll      = "scroll"
@@ -139,7 +140,7 @@ func (e UIEvent) Validate() error {
 	}
 	switch e.Kind {
 	case UIEventClick, UIEventDoubleClick, UIEventChange, UIEventSubmit, UIEventSelect, UIEventToggle,
-		UIEventResize, UIEventDragEnd, UIEventDrop, UIEventStroke, UIEventView, UIEventScroll, UIEventZoom,
+		UIEventResize, UIEventDragEnd, UIEventDrop, UIEventFileDrop, UIEventStroke, UIEventView, UIEventScroll, UIEventZoom,
 		UIEventShortcut, UIEventMedia, UIEventClose:
 	default:
 		return ErrProtocol
@@ -213,9 +214,10 @@ type UIContainerProps struct {
 	ScrollBoth    bool            `json:"scroll_both,omitempty"`
 	TrackScroll   bool            `json:"track_scroll,omitempty"`
 	ScrollTarget  *UIScrollTarget `json:"scroll_target,omitempty"`
-	DropTarget    bool            `json:"drop_target,omitempty"`
-	DropHighlight bool            `json:"drop_highlight,omitempty"`
-	Clickable     bool            `json:"clickable,omitempty"`
+	DropTarget    bool             `json:"drop_target,omitempty"`
+	DropHighlight bool             `json:"drop_highlight,omitempty"`
+	FileDrop      *UIFileDropProps `json:"file_drop,omitempty"`
+	Clickable     bool             `json:"clickable,omitempty"`
 	Shortcuts     []string        `json:"shortcuts,omitempty"`
 	Tooltip       string          `json:"tooltip,omitempty"`
 }
@@ -349,6 +351,15 @@ type UIEmptyProps struct {
 	BorderWidth int                `json:"border_width,omitempty"`
 	Shadow      [2]int             `json:"shadow,omitempty"`
 	PickFile    *UIFilePickerProps `json:"pick_file,omitempty"`
+	FileDrop    *UIFileDropProps   `json:"file_drop,omitempty"`
+}
+
+type UIFileDropProps struct {
+	Extensions []string `json:"extensions,omitempty"`
+	Multiple   bool     `json:"multiple,omitempty"`
+	AllowDirs  bool     `json:"allow_dirs,omitempty"`
+	Hint       string   `json:"hint,omitempty"`
+	Disabled   bool     `json:"disabled,omitempty"`
 }
 
 type UISelectProps struct {
@@ -790,6 +801,9 @@ func validateUINode(n UINode, depth int, count *int, canvasOps *int, nodeKinds m
 		if p.PickFile != nil && !validFilePickerProps(*p.PickFile) {
 			return ErrUITree
 		}
+		if p.FileDrop != nil && !validFileDropProps(*p.FileDrop) {
+			return ErrUITree
+		}
 	case UINodeSelect:
 		if len(n.Children) != 0 {
 			return ErrUITree
@@ -1075,6 +1089,9 @@ func validContainerProps(p UIContainerProps) bool {
 	default:
 		return false
 	}
+	if p.FileDrop != nil && !validFileDropProps(*p.FileDrop) {
+		return false
+	}
 	return validBorderToken(p.BorderToken)
 }
 
@@ -1161,6 +1178,18 @@ func validFilePickerProps(p UIFilePickerProps) bool {
 	switch p.Mode {
 	case "", "open", "save":
 	default:
+		return false
+	}
+	for _, ext := range p.Extensions {
+		if !localIDPattern.MatchString(ext) {
+			return false
+		}
+	}
+	return true
+}
+
+func validFileDropProps(p UIFileDropProps) bool {
+	if len(p.Extensions) > 32 || !textOK(p.Hint, 120, false) {
 		return false
 	}
 	for _, ext := range p.Extensions {
