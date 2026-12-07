@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	defaultProbeTimeout = 2 * time.Second
+	defaultProbeTimeout = 5 * time.Second
 	maxProbeWorkers     = 4
 	maxProbeOutputBytes = 8192
 	maxVersionRawBytes  = 256
