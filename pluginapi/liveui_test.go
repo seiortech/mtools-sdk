@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -743,11 +744,51 @@ func TestLiveUIHardeningRegressions(t *testing.T) {
 		{Label: "Both", Action: "a", HostAction: "open_app_settings"},
 		{Icon: "play", IconOnly: true},
 		{Label: "Open", ShellAction: "open", ShellPath: "relative/file.txt"},
+		{Label: "Open Folder", ShellAction: ShellActionOpenFolder, ShellPath: "relative/dir"},
+		{Label: "Bad Action", ShellAction: "execute", ShellPath: "/abs/file.txt"},
+		{Label: "Path Without Action", ShellPath: "/abs/file.txt"},
 	}
 	for i, bp := range badButtons {
 		tr := UITree{Rev: 1, Root: UINode{ID: "b", Kind: UINodeButton, Props: toProps(bp)}}
 		if err := tr.Validate(); !errors.Is(err, ErrUITree) {
 			t.Fatalf("badButtons[%d]: expected ErrUITree, got %v", i, err)
+		}
+	}
+
+	absSample := filepath.Join(t.TempDir(), "out.pdf")
+	for _, act := range []string{ShellActionReveal, ShellActionOpen, ShellActionOpenFolder} {
+		tr := UITree{
+			Rev: 1,
+			Root: UINode{
+				ID:   "b",
+				Kind: UINodeButton,
+				Props: toProps(UIButtonProps{
+					Label:       "Act",
+					ShellAction: act,
+					ShellPath:   absSample,
+				}),
+			},
+		}
+		if err := tr.Validate(); err != nil {
+			t.Fatalf("expected valid button for ShellAction=%q, got %v", act, err)
+		}
+	}
+
+	// SafeShellPath validation & normalization
+	if got, ok := SafeShellPath(absSample + string(filepath.Separator) + "." + string(filepath.Separator)); !ok || got != absSample {
+		t.Fatalf("SafeShellPath(unclean) = (%q, %v), want (%q, true)", got, ok, absSample)
+	}
+	for _, bad := range []string{
+		"",
+		"   ",
+		"relative/file.txt",
+		absSample + "\x00",
+		absSample + "\n",
+		absSample + "/" + strings.Repeat("a", 1025),
+		string([]byte{0xff, 0xfe}),
+	} {
+		if got, ok := SafeShellPath(bad); ok {
+			t.Fatalf("SafeShellPath(%q) = (%q, true), want (_, false)", bad, got)
 		}
 	}
 

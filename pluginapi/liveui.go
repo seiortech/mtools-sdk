@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -243,6 +244,30 @@ type UITextProps struct {
 	BindDuration  float64 `json:"bind_duration,omitempty"`   // fallback duration in seconds for live timecode
 }
 
+const (
+	// ShellActionReveal highlights the target file or folder in the OS file manager.
+	ShellActionReveal = "reveal"
+	// ShellActionOpen opens an authorized file (safe document/media) or folder.
+	ShellActionOpen = "open"
+	// ShellActionOpenFolder opens an authorized directory directly in the OS file manager.
+	ShellActionOpenFolder = "open_folder"
+)
+
+// SafeShellPath normalizes and validates a filesystem path for UIButtonProps.ShellPath.
+// It returns the cleaned absolute path and true only if the result satisfies all
+// UITree button validation rules (non-empty, <= 1024 bytes, valid UTF-8 without
+// control characters, absolute, and clean).
+func SafeShellPath(path string) (string, bool) {
+	if path == "" || !utf8.ValidString(path) || strings.ContainsFunc(path, unicode.IsControl) {
+		return "", false
+	}
+	clean := filepath.Clean(path)
+	if !textOK(clean, 1024, true) || !filepath.IsAbs(clean) || filepath.Clean(clean) != clean {
+		return "", false
+	}
+	return clean, true
+}
+
 type UIButtonProps struct {
 	Label       string             `json:"label"`
 	Variant     string             `json:"variant,omitempty"` // "", "primary", "secondary", "danger", "ghost", "swatch", "success"
@@ -263,7 +288,7 @@ type UIButtonProps struct {
 	Grow        bool               `json:"grow,omitempty"`
 	Tooltip     string             `json:"tooltip,omitempty"`
 	PickFile    *UIFilePickerProps `json:"pick_file,omitempty"`
-	ShellAction    string             `json:"shell_action,omitempty"` // "", "reveal", "open"
+	ShellAction    string             `json:"shell_action,omitempty"` // "", "reveal", "open", "open_folder"
 	ShellPath      string             `json:"shell_path,omitempty"`
 	HostAction     string             `json:"host_action,omitempty"`      // "", "open_app_settings", "run_app_setting_action"
 	HostSettingKey string             `json:"host_setting_key,omitempty"` // e.g. "pdfium_wasm_path"
@@ -1176,7 +1201,7 @@ func validButtonProps(p UIButtonProps) bool {
 		if p.ShellPath != "" {
 			return false
 		}
-	case "reveal", "open":
+	case ShellActionReveal, ShellActionOpen, ShellActionOpenFolder:
 		if !textOK(p.ShellPath, 1024, true) || !filepath.IsAbs(p.ShellPath) || filepath.Clean(p.ShellPath) != p.ShellPath {
 			return false
 		}

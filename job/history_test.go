@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type testHistoryItem struct {
@@ -196,4 +197,162 @@ func TestHistoryStorePermissionsAndConcurrency(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestHistoryEntryJSONAndRepositoryInterface(t *testing.T) {
+	tmpDir := t.TempDir()
+	p := filepath.Join(tmpDir, "history.json")
+
+	var repo HistoryRepository[HistoryEntry] = NewHistoryStoreWithLimit[HistoryEntry](p, 3)
+
+	ts := time.Date(2026, 12, 7, 15, 30, 0, 0, time.UTC)
+	entry := HistoryEntry{
+		ID:          "ff-1",
+		Operation:   "convert",
+		Title:       "clip.mp4",
+		Summary:     "Converted to H.264 MP4",
+		OutputFile:  filepath.Join(tmpDir, "clip.mp4"),
+		OutputDir:   tmpDir,
+		Outputs:     []string{filepath.Join(tmpDir, "clip.mp4")},
+		FileCount:   1,
+		Status:      "succeeded",
+		CompletedAt: ts,
+		Meta:        map[string]string{"codec": "libx264"},
+	}
+	if entry.GetID() != "ff-1" {
+		t.Fatalf("GetID() = %q, want ff-1", entry.GetID())
+	}
+	if err := repo.Add(entry); err != nil {
+		t.Fatalf("repo.Add: %v", err)
+	}
+	if err := repo.Reload(); err != nil {
+		t.Fatalf("repo.Reload: %v", err)
+	}
+	got := repo.All()
+	if len(got) != 1 {
+		t.Fatalf("expected 1 entry, got %d", len(got))
+	}
+	g := got[0]
+	if g.ID != entry.ID || g.Operation != entry.Operation || g.Title != entry.Title ||
+		g.Summary != entry.Summary || g.OutputFile != entry.OutputFile || g.OutputDir != entry.OutputDir ||
+		len(g.Outputs) != 1 || g.Outputs[0] != entry.Outputs[0] || g.FileCount != 1 ||
+		g.Status != "succeeded" || !g.CompletedAt.Equal(ts) || g.Meta["codec"] != "libx264" {
+		t.Fatalf("round-trip mismatch:\ngot:  %+v\nwant: %+v", g, entry)
+	}
+
+	// Verify exact JSON keys match host Global History expectations.
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var decoded []map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal raw: %v", err)
+	}
+	for _, key := range []string{"id", "operation", "title", "summary", "output_file", "output_dir", "outputs", "file_count", "status", "completed_at", "meta"} {
+		if _, ok := decoded[0][key]; !ok {
+			t.Fatalf("expected JSON key %q in persisted HistoryEntry", key)
+		}
+	}
+}
+
+func TestHistoryStoreCrossProcessSync(t *testing.T) {
+	t.Run("external clear is observed and next Add does not resurrect", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		p := filepath.Join(tmpDir, "history.json")
+		store := NewHistoryStore[HistoryEntry](p)
+
+		if err := store.Add(HistoryEntry{ID: "1", Operation: "convert", Summary: "One"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Add(HistoryEntry{ID: "2", Operation: "trim", Summary: "Two"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Simulate host ClearGlobalHistory overwriting history.json with "[]".
+		if err := os.WriteFile(p, []byte("[]"), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := store.Count(); got != 0 {
+			t.Fatalf("Count after external clear = %d, want 0", got)
+		}
+		if items := store.All(); len(items) != 0 {
+			t.Fatalf("All after external clear = %+v, want empty", items)
+		}
+
+		// Adding a new entry must NOT resurrect IDs "1" or "2".
+		if err := store.Add(HistoryEntry{ID: "3", Operation: "gif", Summary: "Three"}); err != nil {
+			t.Fatal(err)
+		}
+		items := store.All()
+		if len(items) != 1 || items[0].ID != "3" {
+			t.Fatalf("expected only ID 3 after external clear + Add, got %+v", items)
+		}
+	})
+
+	t.Run("external single delete is preserved across Add and Delete", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		p := filepath.Join(tmpDir, "history.json")
+		store := NewHistoryStore[HistoryEntry](p)
+
+		for _, id := range []string{"a", "b", "c"} {
+			if err := store.Add(HistoryEntry{ID: id, Operation: "convert", Summary: "item " + id}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Simulate host DeleteGlobalHistory removing "b" on disk.
+		remaining := []HistoryEntry{
+			{ID: "c", Operation: "convert", Summary: "item c"},
+			{ID: "a", Operation: "convert", Summary: "item a"},
+		}
+		raw, err := json.Marshal(remaining)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		items := store.All()
+		if len(items) != 2 || items[0].ID != "c" || items[1].ID != "a" {
+			t.Fatalf("All after external delete = %+v, want [c, a]", items)
+		}
+
+		if err := store.Add(HistoryEntry{ID: "d", Operation: "trim", Summary: "item d"}); err != nil {
+			t.Fatal(err)
+		}
+		items = store.All()
+		if len(items) != 3 || items[0].ID != "d" || items[1].ID != "c" || items[2].ID != "a" {
+			t.Fatalf("Add resurrected deleted item: got %+v, want [d, c, a]", items)
+		}
+	})
+
+	t.Run("external file removal resets items and Reload succeeds", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		p := filepath.Join(tmpDir, "history.json")
+		store := NewHistoryStore[HistoryEntry](p)
+
+		if err := store.Add(HistoryEntry{ID: "x", Operation: "convert", Summary: "X"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+
+		if got := store.Count(); got != 0 {
+			t.Fatalf("Count after file removal = %d, want 0", got)
+		}
+		if err := store.Reload(); err != nil {
+			t.Fatalf("Reload on missing file returned error: %v", err)
+		}
+		if err := store.Add(HistoryEntry{ID: "y", Operation: "convert", Summary: "Y"}); err != nil {
+			t.Fatalf("Add after file removal: %v", err)
+		}
+		items := store.All()
+		if len(items) != 1 || items[0].ID != "y" {
+			t.Fatalf("expected only ID y after removal + Add, got %+v", items)
+		}
+	})
 }
