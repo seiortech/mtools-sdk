@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -71,18 +72,19 @@ func TestServeLiveLifecycle(t *testing.T) {
 		t.Fatalf("unexpected init reply: %+v", r1)
 	}
 
+	wantSharedDir := filepath.Join(t.TempDir(), "mtools-shared-tools")
 	openParams, _ := json.Marshal(UIOpenParams{
 		Tool:     "echo",
 		Viewport: UIViewport{Width: 800, Height: 600},
-		Settings: map[string]string{SettingSharedToolsDir: "/tmp/mtools-shared-tools"},
+		Settings: map[string]string{SettingSharedToolsDir: wantSharedDir},
 	})
 	send(Message{JSONRPC: "2.0", ID: 2, Method: MethodUIOpen, Params: openParams})
 	r2 := recv()
 	if r2.ID != 2 || r2.Error != nil {
 		t.Fatalf("unexpected open reply: %+v", r2)
 	}
-	if sharedToolsDir != "/tmp/mtools-shared-tools" {
-		t.Fatalf("expected session.SharedToolsDir() == /tmp/mtools-shared-tools, got %q", sharedToolsDir)
+	if sharedToolsDir != wantSharedDir {
+		t.Fatalf("expected session.SharedToolsDir() == %q, got %q", wantSharedDir, sharedToolsDir)
 	}
 	tree, err := DecodeTree(r2.Result)
 	if err != nil || tree.Rev != 1 {

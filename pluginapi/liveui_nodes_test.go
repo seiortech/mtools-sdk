@@ -154,7 +154,7 @@ func TestVideoSelectStyleAndTextInputWidthValidation(t *testing.T) {
 					ID:   "vid",
 					Kind: UINodeVideo,
 					Props: toProps(UIVideoProps{
-						Src:        "file:/tmp/demo.mp4",
+						Src:        "file:" + filepath.Join(t.TempDir(), "demo.mp4"),
 						Fit:        "contain",
 						Surface:    "stage",
 						Fill:       true,
