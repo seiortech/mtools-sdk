@@ -47,34 +47,26 @@ func platformReveal(ctx context.Context, clean string) error {
 	return linuxLaunch(ctx, parent)
 }
 
-func platformOpenFolder(ctx context.Context, clean string) error {
+func openWithXDG(ctx context.Context, target string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if !linuxHasGUI() {
 		return fmt.Errorf("%w: no DISPLAY or WAYLAND_DISPLAY", ErrUnsupported)
 	}
-	return linuxLaunch(ctx, clean)
+	return linuxLaunch(ctx, target)
+}
+
+func platformOpenFolder(ctx context.Context, clean string) error {
+	return openWithXDG(ctx, clean)
 }
 
 func platformOpenFile(ctx context.Context, clean string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !linuxHasGUI() {
-		return fmt.Errorf("%w: no DISPLAY or WAYLAND_DISPLAY", ErrUnsupported)
-	}
-	return linuxLaunch(ctx, clean)
+	return openWithXDG(ctx, clean)
 }
 
 func platformOpenURL(ctx context.Context, rawURL string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if !linuxHasGUI() {
-		return fmt.Errorf("%w: no DISPLAY or WAYLAND_DISPLAY", ErrUnsupported)
-	}
-	return linuxLaunch(ctx, rawURL)
+	return openWithXDG(ctx, rawURL)
 }
 
 func revealViaFileManager1(ctx context.Context, clean string) error {

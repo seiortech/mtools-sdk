@@ -161,37 +161,14 @@ func TestVerifiedBundleNilReceivers(t *testing.T) {
 func TestInspectBundleRejections(t *testing.T) {
 	t.Run("tampered signature", func(t *testing.T) {
 		data, _ := buildSignedBundle(t, "linux-amd64", nil)
-		zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var out bytes.Buffer
-		zw := zip.NewWriter(&out)
-		for _, f := range zr.File {
-			rc, err := f.Open()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var b bytes.Buffer
-			if _, err := b.ReadFrom(rc); err != nil {
-				t.Fatal(err)
-			}
-			_ = rc.Close()
-			raw := b.Bytes()
-			if f.Name == "SIGNATURE" {
+		tampered := rewriteZipWithMutator(t, data, func(name string, raw []byte) []byte {
+			if name == "SIGNATURE" {
 				raw[0] ^= 0xff
 			}
-			h := &zip.FileHeader{Name: f.Name, Method: zip.Deflate}
-			h.SetMode(f.Mode())
-			w, err := zw.CreateHeader(h)
-			if err != nil {
-				t.Fatal(err)
-			}
-			_, _ = w.Write(raw)
-		}
-		_ = zw.Close()
+			return raw
+		})
 
-		_, err = InspectBundle(context.Background(), bytes.NewReader(out.Bytes()), "linux-amd64")
+		_, err := InspectBundle(context.Background(), bytes.NewReader(tampered), "linux-amd64")
 		if !errors.Is(err, ErrSignature) {
 			t.Fatalf("expected ErrSignature, got %v", err)
 		}

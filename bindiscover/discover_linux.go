@@ -4,7 +4,6 @@ package bindiscover
 
 import (
 	"os"
-	"os/user"
 	"path/filepath"
 	"strings"
 )
@@ -58,14 +57,4 @@ func classifyLinuxDirSource(dir string, fallback Source) Source {
 	default:
 		return fallback
 	}
-}
-
-func realUserHome() string {
-	if u, err := user.Current(); err == nil && u != nil && filepath.IsAbs(u.HomeDir) {
-		return filepath.Clean(u.HomeDir)
-	}
-	if h, err := os.UserHomeDir(); err == nil && filepath.IsAbs(h) {
-		return filepath.Clean(h)
-	}
-	return ""
 }

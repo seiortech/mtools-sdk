@@ -139,11 +139,12 @@ func DangerButton(c *ui.Context, label string, onClick func()) ui.Element {
 	bg := theme.Danger
 	var shadowOff float32 = 3
 
+	darkInk := theme.PaletteFor(false).Ink
 	if b.Pressed() {
-		bg = theme.Danger.Mix(theme.Ink, 0.30)
+		bg = theme.Danger.Mix(darkInk, 0.30)
 		shadowOff = 1
 	} else if b.Hovered() {
-		bg = theme.Danger.Mix(theme.Ink, 0.15)
+		bg = theme.Danger.Mix(darkInk, 0.15)
 	}
 
 	b.Background(bg).

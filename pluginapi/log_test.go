@@ -163,7 +163,12 @@ func TestServeAndServeLiveContextLogging(t *testing.T) {
 		}))
 
 		id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
-		live := &loggingLiveFixture{}
+		live := &stubLiveApp{
+			onOpen: func(_ context.Context, _ UIOpenParams, s *UISession) (UITree, error) {
+				s.Logger().Info("live open called", "component", "live_fixture")
+				return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
+			},
+		}
 		done := make(chan error, 1)
 		go func() {
 			done <- ServeLive(ctx, inRead, outWrite, id, nil, live)
@@ -198,17 +203,6 @@ func TestServeAndServeLiveContextLogging(t *testing.T) {
 			t.Fatalf("expected live open log, got: %s", logged)
 		}
 	})
-}
-
-type loggingLiveFixture struct{}
-
-func (l *loggingLiveFixture) Open(_ context.Context, _ UIOpenParams, s *UISession) (UITree, error) {
-	s.Logger().Info("live open called", "component", "live_fixture")
-	return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
-}
-
-func (l *loggingLiveFixture) Event(_ context.Context, _ UIEvent, _ *UISession) error {
-	return nil
 }
 
 type syncWriter struct {

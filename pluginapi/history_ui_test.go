@@ -8,14 +8,6 @@ import (
 	"unicode/utf8"
 )
 
-func countNodes(n UINode) int {
-	total := 1
-	for _, ch := range n.Children {
-		total += countNodes(ch)
-	}
-	return total
-}
-
 func wrapHistoryAndValidate(t *testing.T, sec UINode) UITree {
 	t.Helper()
 	tree := UITree{

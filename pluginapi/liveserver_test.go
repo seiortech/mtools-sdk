@@ -12,43 +12,37 @@ import (
 	"time"
 )
 
-type fakeLiveUI struct {
-	events         []UIEvent
-	sharedToolsDir string
-}
-
-func (f *fakeLiveUI) Open(ctx context.Context, p UIOpenParams, s *UISession) (UITree, error) {
-	f.sharedToolsDir = s.SharedToolsDir()
-	return UITree{
-		Root: UINode{
-			ID:   "root",
-			Kind: UINodeColumn,
-			Children: []UINode{
-				{ID: "msg", Kind: UINodeText, Props: map[string]json.RawMessage{"text": json.RawMessage(`"ready"`)}},
-			},
-		},
-	}, nil
-}
-
-func (f *fakeLiveUI) Event(ctx context.Context, ev UIEvent, s *UISession) error {
-	f.events = append(f.events, ev)
-	return s.Render(UITree{
-		Root: UINode{
-			ID:   "root",
-			Kind: UINodeColumn,
-			Children: []UINode{
-				{ID: "msg", Kind: UINodeText, Props: map[string]json.RawMessage{"text": json.RawMessage(`"updated"`)}},
-			},
-		},
-	})
-}
-
 func TestServeLiveLifecycle(t *testing.T) {
 	inRead, inWrite := io.Pipe()
 	outRead, outWrite := io.Pipe()
 
 	id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
-	live := &fakeLiveUI{}
+	var sharedToolsDir string
+	live := &stubLiveApp{
+		onOpen: func(ctx context.Context, p UIOpenParams, s *UISession) (UITree, error) {
+			sharedToolsDir = s.SharedToolsDir()
+			return UITree{
+				Root: UINode{
+					ID:   "root",
+					Kind: UINodeColumn,
+					Children: []UINode{
+						{ID: "msg", Kind: UINodeText, Props: map[string]json.RawMessage{"text": json.RawMessage(`"ready"`)}},
+					},
+				},
+			}, nil
+		},
+		onEvent: func(ctx context.Context, ev UIEvent, s *UISession) error {
+			return s.Render(UITree{
+				Root: UINode{
+					ID:   "root",
+					Kind: UINodeColumn,
+					Children: []UINode{
+						{ID: "msg", Kind: UINodeText, Props: map[string]json.RawMessage{"text": json.RawMessage(`"updated"`)}},
+					},
+				},
+			})
+		},
+	}
 	done := make(chan error, 1)
 	go func() {
 		done <- ServeLive(context.Background(), inRead, outWrite, id, nil, live)
@@ -87,8 +81,8 @@ func TestServeLiveLifecycle(t *testing.T) {
 	if r2.ID != 2 || r2.Error != nil {
 		t.Fatalf("unexpected open reply: %+v", r2)
 	}
-	if live.sharedToolsDir != "/tmp/mtools-shared-tools" {
-		t.Fatalf("expected session.SharedToolsDir() == /tmp/mtools-shared-tools, got %q", live.sharedToolsDir)
+	if sharedToolsDir != "/tmp/mtools-shared-tools" {
+		t.Fatalf("expected session.SharedToolsDir() == /tmp/mtools-shared-tools, got %q", sharedToolsDir)
 	}
 	tree, err := DecodeTree(r2.Result)
 	if err != nil || tree.Rev != 1 {
@@ -155,42 +149,6 @@ func TestUISessionRenderConcurrentOrder(t *testing.T) {
 	}
 }
 
-type raceOpenLiveUI struct {
-	preOpenErr  error
-	openStarted chan struct{}
-	renderDone  chan struct{}
-	stopStress  chan struct{}
-}
-
-func (r *raceOpenLiveUI) Open(ctx context.Context, p UIOpenParams, s *UISession) (UITree, error) {
-	close(r.openStarted)
-	// Concurrent Render before Open returns must be rejected with ErrProtocol
-	// and never race ahead of ui.open's reply on the wire.
-	r.preOpenErr = s.Render(UITree{Root: UINode{ID: "early", Kind: UINodeColumn}})
-	go func() {
-		// Actively stress Render across the Open return / openAndReply boundary.
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-r.stopStress:
-				return
-			default:
-			}
-			_ = s.Render(UITree{Root: UINode{ID: "race", Kind: UINodeColumn}})
-		}
-	}()
-	<-r.renderDone
-	return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
-}
-
-func (r *raceOpenLiveUI) Event(ctx context.Context, ev UIEvent, s *UISession) error {
-	if ev.Kind == UIEventClick {
-		panic("boom event")
-	}
-	return nil
-}
-
 type panicInspectRunner struct{}
 
 func (panicInspectRunner) Run(ctx context.Context, p RunParams, emit func(Progress) error) (RunResult, error) {
@@ -206,10 +164,38 @@ func TestServeLiveOpenRenderRaceAndPanicRecovery(t *testing.T) {
 	outRead, outWrite := io.Pipe()
 
 	id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
-	live := &raceOpenLiveUI{
-		openStarted: make(chan struct{}),
-		renderDone:  make(chan struct{}),
-		stopStress:  make(chan struct{}),
+	var preOpenErr error
+	openStarted := make(chan struct{})
+	renderDone := make(chan struct{})
+	stopStress := make(chan struct{})
+	live := &stubLiveApp{
+		onOpen: func(ctx context.Context, p UIOpenParams, s *UISession) (UITree, error) {
+			close(openStarted)
+			// Concurrent Render before Open returns must be rejected with ErrProtocol
+			// and never race ahead of ui.open's reply on the wire.
+			preOpenErr = s.Render(UITree{Root: UINode{ID: "early", Kind: UINodeColumn}})
+			go func() {
+				// Actively stress Render across the Open return / openAndReply boundary.
+				for {
+					select {
+					case <-ctx.Done():
+						return
+					case <-stopStress:
+						return
+					default:
+					}
+					_ = s.Render(UITree{Root: UINode{ID: "race", Kind: UINodeColumn}})
+				}
+			}()
+			<-renderDone
+			return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
+		},
+		onEvent: func(ctx context.Context, ev UIEvent, s *UISession) error {
+			if ev.Kind == UIEventClick {
+				panic("boom event")
+			}
+			return nil
+		},
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -240,15 +226,15 @@ func TestServeLiveOpenRenderRaceAndPanicRecovery(t *testing.T) {
 
 	openParams, _ := json.Marshal(UIOpenParams{Tool: "echo", Viewport: UIViewport{Width: 800, Height: 600}})
 	send(Message{JSONRPC: "2.0", ID: 2, Method: MethodUIOpen, Params: openParams})
-	<-live.openStarted
-	close(live.renderDone)
+	<-openStarted
+	close(renderDone)
 
 	r2 := recv()
 	if r2.ID != 2 || r2.Error != nil {
 		t.Fatalf("expected ui.open reply ID=2 first, got %+v", r2)
 	}
-	if live.preOpenErr != ErrProtocol {
-		t.Fatalf("expected pre-open Render to return ErrProtocol, got %v", live.preOpenErr)
+	if preOpenErr != ErrProtocol {
+		t.Fatalf("expected pre-open Render to return ErrProtocol, got %v", preOpenErr)
 	}
 	// Drain any post-open ui.tree pushed by the stress goroutine before sending Inspect.
 	var r3 Message
@@ -271,7 +257,7 @@ func TestServeLiveOpenRenderRaceAndPanicRecovery(t *testing.T) {
 	}
 
 	// Run + post-completion MethodCancel must not kill ServeLive.
-	close(live.stopStress)
+	close(stopStress)
 	runParams, _ := json.Marshal(RunParams{JobID: "job-1", Tool: "echo", Action: "run", Inputs: map[string][]string{}, Settings: map[string]string{}})
 	send(Message{JSONRPC: "2.0", ID: 4, Method: MethodRun, Params: runParams})
 	var r4 Message
@@ -297,33 +283,20 @@ func TestServeLiveOpenRenderRaceAndPanicRecovery(t *testing.T) {
 	}
 }
 
-type closerLiveFixture struct {
-	closeCalls int
-}
-
-func (c *closerLiveFixture) Open(_ context.Context, _ UIOpenParams, _ *UISession) (UITree, error) {
-	return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
-}
-
-func (c *closerLiveFixture) Event(_ context.Context, ev UIEvent, _ *UISession) error {
-	if ev.Kind == UIEventClick {
-		return errors.New("non-fatal ordinary event error")
-	}
-	return nil
-}
-
-func (c *closerLiveFixture) Close(_ context.Context) error {
-	c.closeCalls++
-	return nil
-}
-
 func TestServeLiveCloserAndNonFatalEvent(t *testing.T) {
 	host, child := net.Pipe()
 	defer host.Close()
 	host.SetDeadline(time.Now().Add(5 * time.Second))
 
 	id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
-	live := &closerLiveFixture{}
+	live := &stubLiveApp{
+		onEvent: func(_ context.Context, ev UIEvent, _ *UISession) error {
+			if ev.Kind == UIEventClick {
+				return errors.New("non-fatal ordinary event error")
+			}
+			return nil
+		},
+	}
 	done := make(chan error, 1)
 	go func() {
 		done <- ServeLive(t.Context(), child, child, id, nil, live)
@@ -371,29 +344,6 @@ func TestServeLiveCloserAndNonFatalEvent(t *testing.T) {
 	}
 }
 
-type panicOpenCloseLive struct {
-	panicOpen  bool
-	panicClose bool
-}
-
-func (p *panicOpenCloseLive) Open(_ context.Context, _ UIOpenParams, _ *UISession) (UITree, error) {
-	if p.panicOpen {
-		panic("boom in open")
-	}
-	return UITree{Root: UINode{ID: "root", Kind: UINodeColumn}}, nil
-}
-
-func (p *panicOpenCloseLive) Event(_ context.Context, _ UIEvent, _ *UISession) error {
-	return nil
-}
-
-func (p *panicOpenCloseLive) Close(_ context.Context) error {
-	if p.panicClose {
-		panic("boom in close")
-	}
-	return nil
-}
-
 type panicRunRunner struct{}
 
 func (panicRunRunner) Run(_ context.Context, _ RunParams, _ func(Progress) error) (RunResult, error) {
@@ -407,7 +357,11 @@ func TestServeLivePanicRecovery(t *testing.T) {
 		host.SetDeadline(time.Now().Add(5 * time.Second))
 
 		id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
-		live := &panicOpenCloseLive{panicOpen: true}
+		live := &stubLiveApp{
+			onOpen: func(_ context.Context, _ UIOpenParams, _ *UISession) (UITree, error) {
+				panic("boom in open")
+			},
+		}
 		done := make(chan error, 1)
 		go func() {
 			done <- ServeLive(t.Context(), child, child, id, panicRunRunner{}, live)
@@ -457,7 +411,11 @@ func TestServeLivePanicRecovery(t *testing.T) {
 		host.SetDeadline(time.Now().Add(5 * time.Second))
 
 		id := InitializeResult{Protocol: Protocol, PluginID: "org.example.live", Version: "1.0.0"}
-		live := &panicOpenCloseLive{panicClose: true}
+		live := &stubLiveApp{
+			onClose: func(_ context.Context) error {
+				panic("boom in close")
+			},
+		}
 		done := make(chan error, 1)
 		go func() {
 			done <- ServeLive(t.Context(), child, child, id, nil, live)

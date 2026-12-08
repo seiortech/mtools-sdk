@@ -6,18 +6,6 @@ import (
 	"unicode/utf8"
 )
 
-func findNode(root UINode, id string) (UINode, bool) {
-	if root.ID == id {
-		return root, true
-	}
-	for _, ch := range root.Children {
-		if found, ok := findNode(ch, id); ok {
-			return found, true
-		}
-	}
-	return UINode{}, false
-}
-
 func wrapAndValidateDialog(t *testing.T, dlg UINode) UITree {
 	t.Helper()
 	tree := UITree{
