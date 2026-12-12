@@ -102,6 +102,7 @@ func runPack(args []string) error {
 	iconPath := fs.String("icon", "", "Path to optional icon.svg (auto-detected next to manifest.json if omitted)")
 	binPath := fs.String("bin", "", "Path to entry executable binary (optional override)")
 	platform := fs.String("platform", "", "Target platform, e.g. darwin-arm64 (defaults to manifest or host)")
+	version := fs.String("version", "", "Override manifest version (optional leading 'v' stripped)")
 	outFile := fs.String("out", "", "Output zip file path (required)")
 	_ = fs.Parse(args)
 
@@ -145,6 +146,9 @@ func runPack(args []string) error {
 	var m pluginapi.Manifest
 	if err := json.Unmarshal(manifestData, &m); err != nil {
 		return fmt.Errorf("parse manifest: %w", err)
+	}
+	if *version != "" {
+		m.Version = strings.TrimPrefix(strings.TrimSpace(*version), "v")
 	}
 
 	if *platform != "" {

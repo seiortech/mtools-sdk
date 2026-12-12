@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/seiortech/mtools-sdk/bundle"
 	"github.com/seiortech/mtools-sdk/pluginapi"
 )
 
@@ -388,5 +390,67 @@ func TestRunPackIconAutoAndExplicit(t *testing.T) {
 		"-out", filepath.Join(tmp, "invalid-icon.zip"),
 	}); err == nil {
 		t.Fatalf("expected error for invalid icon.svg")
+	}
+}
+
+func TestRunPackVersionOverride(t *testing.T) {
+	tmp := t.TempDir()
+	if err := runKeygen([]string{"-out", tmp}); err != nil {
+		t.Fatalf("keygen: %v", err)
+	}
+	keyPriv := filepath.Join(tmp, "key.priv")
+
+	pluginDir := filepath.Join(tmp, "plugin")
+	if err := os.MkdirAll(filepath.Join(pluginDir, "bin"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginDir, "bin", "tool"), []byte("#!/bin/sh\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	m := pluginapi.Manifest{
+		Schema:       1,
+		ID:           "com.example.versioned",
+		Name:         "Versioned Plugin",
+		Version:      "1.0.0",
+		Platform:     runtime.GOOS + "-" + runtime.GOARCH,
+		Publisher:    pluginapi.Publisher{Name: "Tester"},
+		Capabilities: []pluginapi.Capability{pluginapi.Process},
+		Entry:        pluginapi.Entry{Kind: "sidecar", Path: "bin/tool", Protocol: pluginapi.Protocol},
+		Tools:        []pluginapi.Tool{{ID: "ver", Name: "Ver", Category: "Examples"}},
+		Files: map[string]pluginapi.FileInfo{
+			"bin/tool": {Executable: true},
+		},
+	}
+	mBytes, _ := json.Marshal(m)
+	manifestPath := filepath.Join(pluginDir, "manifest.json")
+	if err := os.WriteFile(manifestPath, mBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	outZip := filepath.Join(tmp, "versioned.zip")
+	if err := runPack([]string{"-manifest", manifestPath, "-key", keyPriv, "-version", "v0.2.1", "-out", outZip}); err != nil {
+		t.Fatalf("pack -version: %v", err)
+	}
+	f, err := os.Open(outZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	inspected, err := bundle.InspectBundle(context.Background(), f, runtime.GOOS+"-"+runtime.GOARCH)
+	if err != nil {
+		t.Fatalf("inspect packed bundle: %v", err)
+	}
+	if got := inspected.Manifest().Version; got != "0.2.1" {
+		t.Fatalf("packed manifest version = %q, want 0.2.1", got)
+	}
+
+	if err := runPack([]string{
+		"-manifest", manifestPath,
+		"-key", keyPriv,
+		"-version", "invalid",
+		"-out", filepath.Join(tmp, "bad-version.zip"),
+	}); err == nil {
+		t.Fatalf("expected error for invalid -version")
 	}
 }
